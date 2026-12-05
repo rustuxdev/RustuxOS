@@ -151,21 +151,41 @@ impl Display {
     /// number — trivially increasing since presents complete synchronously.
     pub fn present_canvas(&self, pixels: *const u32, stride: usize, damage: &[Rect]) -> Result<u64> {
         let fd = self.fd()?;
+        // Clip every rectangle to the real screen: damage rects derive from client-controlled
+        // window geometry, and an out-of-bounds one would otherwise read past the canvas.
+        // (Two ioctls per present are noise next to the frame copy itself.)
+        let m = probe(fd)?;
+        let sw = m.stride.min(stride as u32);
+        let sh = m.height;
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         for r in damage.iter().take(RECTS_MAX) {
+            if r.x >= sw || r.y >= sh {
+                continue;
+            }
+            let w = r.w.min(sw - r.x);
+            let yend = (r.y as u64 + r.h as u64).min(sh as u64) as u32;
             let mut row = r.y;
-            while row < r.y + r.h {
+            while row < yend {
                 let off = (row as u64) * (stride as u64) * 4 + (r.x as u64) * 4;
-                let len = (r.w as usize) * 4;
-                // SAFETY: the caller guarantees the canvas covers the rectangle; the slice
-                // is read-only here and the kernel copies it synchronously.
+                let len = (w as usize) * 4;
+                // SAFETY: the rectangle is clipped to the screen, the canvas is stride*height
+                // pixels, and the caller guarantees `pixels` is that canvas' base; the kernel
+                // copies the slice synchronously and does not retain it.
                 let src = unsafe {
                     core::slice::from_raw_parts(
                         (pixels as *const u8).add((row as usize) * stride * 4 + (r.x as usize) * 4),
                         len,
                     )
                 };
-                let _ = sys::fd_pwrite(fd, src, off)?;
+                // fbdev writes of a few KiB are not partial in practice, but loop anyway.
+                let mut done = 0usize;
+                while done < len {
+                    match sys::fd_pwrite(fd, &src[done..], off + done as u64) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(e) => return Err(e),
+                    }
+                }
                 row += 1;
             }
         }
