@@ -22,7 +22,9 @@ pub use vibe_abi as abi;
 
 pub mod channel;
 pub mod cli;
+pub mod display;
 pub mod env;
+pub mod input;
 pub mod error;
 pub mod fs;
 pub mod handle;
