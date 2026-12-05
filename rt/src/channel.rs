@@ -59,13 +59,41 @@ struct MsgHdr {
     _pad2: u32,
 }
 
+/// The kernel's ucred for SO_PEERCRED.
+#[repr(C)]
+struct UCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+/// The pid of the channel peer. VMO memory descriptors must name memory owned by the
+/// process at the other end — anything else is a confused-deputy read of a third process's
+/// memory through this one (`process_vm_readv` authorizes against the target, not the
+/// sender's relationship to it).
+fn peer_pid(fd: u64) -> Result<u64> {
+    let mut cred = UCred { pid: 0, uid: 0, gid: 0 };
+    let mut len = core::mem::size_of::<UCred>() as u32;
+    sys::getsockopt(
+        fd,
+        SOL_SOCKET as u64,
+        17, // SO_PEERCRED
+        &mut cred as *mut UCred as u64,
+        &mut len as *mut u32 as u64,
+    )?;
+    Ok(cred.pid as u64)
+}
+
 fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
     let iov = IOVec {
         base: data.as_ptr() as u64,
         len: data.len() as u64,
     };
-    // Control buffer: one cmsghdr (16 bytes) + up to 16 fds.
-    let mut cbuf = [0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8];
+    // Control buffer: one cmsghdr (16 bytes) + up to 16 fds, aligned for the header word.
+    #[repr(align(8))]
+    struct CBuf([u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8]);
+    let mut cbuf = CBuf([0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8]);
+    let cbuf = &mut cbuf.0;
     let controllen = if fds.is_empty() { 0 } else { 16 + 4 * fds.len() };
     let mut msg = MsgHdr {
         name: 0,
@@ -106,7 +134,10 @@ fn recv_with_fds(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
         base: buf.as_mut_ptr() as u64,
         len: buf.len() as u64,
     };
-    let mut cbuf = [0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8];
+    #[repr(align(8))]
+    struct CBuf([u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8]);
+    let mut cbuf = CBuf([0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8]);
+    let cbuf = &mut cbuf.0;
     let mut msg = MsgHdr {
         name: 0,
         namelen: 0,
@@ -261,6 +292,7 @@ impl Channel {
         handles.clear();
         let mut fd_idx = 0usize;
         let mut ok = true;
+        let mut need_peer_check = false;
         for i in 0..nh {
             let base = HDR_LEN + i * DESC_LEN;
             let kind = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
@@ -278,11 +310,18 @@ impl Channel {
                     fd_idx += 1;
                     Backing::Fd { fd: f, aux: a0 }
                 }
-                KIND_VMO => Backing::VmoRemote {
-                    pid: a2,
-                    addr: a0,
-                    len: a1,
-                },
+                KIND_VMO => {
+                    // The descriptor's pid/addr/len are fully sender-controlled; the pid
+                    // must be the peer's own, checked against the kernel's credentials
+                    // below — otherwise the peer could name a third process whose memory
+                    // this process can read, a confused-deputy disclosure.
+                    need_peer_check = true;
+                    Backing::VmoRemote {
+                        pid: a2,
+                        addr: a0,
+                        len: a1,
+                    }
+                }
                 _ => {
                     ok = false;
                     break;
@@ -294,6 +333,26 @@ impl Channel {
                     ok = false;
                     break;
                 }
+            }
+        }
+        // Every received fd a descriptor did not consume is closed here — otherwise a
+        // peer could leak this process's fd table empty by attaching extras.
+        for &f in fds.iter().skip(fd_idx) {
+            let _ = sys::fd_close(f);
+        }
+        if ok && need_peer_check {
+            match peer_pid(fd) {
+                Ok(pp) => {
+                    for h in handles.iter() {
+                        if let Ok((_, Backing::VmoRemote { pid, .. })) = backing_of(h.raw()) {
+                            if pid != pp {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => ok = false,
             }
         }
         if !ok {

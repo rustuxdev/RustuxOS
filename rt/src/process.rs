@@ -286,11 +286,12 @@ impl<'a> Command<'a> {
     }
 }
 
-/// Scratch base: passed fds are re-duplicated in the parent to free fds at or above this
-/// number before the fork, so the child's final dup2 targets (0, 1, 2, 3+slot) can never
-/// collide with a source. The child ends up using these same numbers (fork copies the fd
-/// table), which is what the startup record lists.
-const STAGE_BASE: u64 = 64;
+/// Staging minimum: every passed fd is re-duplicated in the parent to a free fd at or
+/// above this number. Because staged copies are always >= 3 and the only forced target
+/// numbers are the standard streams (0, 1, 2), no staged source can ever collide with a
+/// move target — the child's renumbering is conflict-free by construction, and fd numbers
+/// stay inside the kernel's small per-process fd table (no fixed high staging base).
+const STAGE_MIN: u64 = 3;
 
 fn write_all_fd(fd: u64, mut buf: &[u8]) -> Result<()> {
     while !buf.is_empty() {
@@ -309,7 +310,9 @@ fn spawn_linux(
     handles: &[Handle],
     env_changes: &crate::env::Changes,
 ) -> Result<Process> {
-    if handles.len() > 24 {
+    // Kernel MAX_FDS is 16: slots land at fd 3+slot, so slot 12 is the last that fits.
+    // (If the kernel raises MAX_FDS this cap can move with it.)
+    if handles.len() > 12 {
         return Err(Error::LIMIT);
     }
     // ---- collect the pass-downs ----
@@ -319,21 +322,32 @@ fn spawn_linux(
     let stderr_slot = crate::env::declared_in(blob, "stderr");
     for (slot, h) in handles.iter().enumerate() {
         let (obj_type, backing) = backing_of(h.raw())?;
-        let target = match slot {
-            0 => 0,
-            1 => 1,
-            s if Some(s) == stderr_slot => 2,
-            s => 3 + s as u64,
+        // Only the standard streams need fixed numbers: slot 0 -> fd 0, slot 1 -> fd 1,
+        // the declared error stream -> fd 2. Every other handle keeps whatever staged
+        // number it lands on (always >= 3), which the record simply declares.
+        let stdio_target = match slot {
+            0 => Some(0u64),
+            1 => Some(1u64),
+            s if Some(s) == stderr_slot => Some(2u64),
+            _ => None,
         };
         match backing {
             Backing::Fd { fd, aux } => {
-                // Duplicate to a fresh non-CLOEXEC fd >= STAGE_BASE. F_DUPFD leaves CLOEXEC
-                // clear on the new fd, which is exactly what must survive the exec.
-                let sfd = sys::fcntl(fd, sys::fcntl::F_DUPFD, STAGE_BASE)?;
-                staged.push((sfd, target));
+                // Duplicate to a fresh non-CLOEXEC fd >= STAGE_MIN. F_DUPFD leaves CLOEXEC
+                // clear on the new fd, which is exactly what must survive the exec. Staged
+                // copies are never at 0/1/2, so the stdio moves below can never clobber
+                // another pass-down — no renumbering conflicts exist by construction.
+                let sfd = sys::fcntl(fd, sys::fcntl::F_DUPFD, STAGE_MIN)?;
+                let final_fd = match stdio_target {
+                    Some(t) => {
+                        staged.push((sfd, t));
+                        t
+                    }
+                    None => sfd,
+                };
                 stage_close.push(sfd);
                 entries.push(crate::start::RecordEntry {
-                    fd: target as u32,
+                    fd: final_fd as u32,
                     obj_type,
                     aux0: aux,
                     aux1: 0,
@@ -383,8 +397,8 @@ fn spawn_linux(
         write_all_fd(mfd, eb)?;
     }
     write_all_fd(mfd, blob)?;
-    // Stage the record fd like the others (non-CLOEXEC, collision-free number).
-    let rec_fd = sys::fcntl(mfd, sys::fcntl::F_DUPFD, STAGE_BASE)?;
+    // Stage the record fd like the others (non-CLOEXEC, above the stdio range).
+    let rec_fd = sys::fcntl(mfd, sys::fcntl::F_DUPFD, STAGE_MIN)?;
     stage_close.push(rec_fd);
     let _ = sys::fd_close(mfd);
 

@@ -72,7 +72,8 @@ impl Vmo {
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         match backing_of(self.0.raw())? {
             (obj::VMO, Backing::VmoLocal { ptr, len }) => {
-                if offset + dst.len() > len {
+                let end = offset.checked_add(dst.len()).ok_or(Error::OUT_OF_RANGE)?;
+                if end > len {
                     return Err(Error::OUT_OF_RANGE);
                 }
                 // SAFETY: the range is inside our own mapping.
@@ -129,7 +130,8 @@ impl Vmo {
     pub fn map(&self, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
         match backing_of(self.0.raw())? {
             (obj::VMO, Backing::VmoLocal { ptr, len: vl }) => {
-                if offset + len > vl {
+                let end = offset.checked_add(len).ok_or(Error::OUT_OF_RANGE)?;
+                if end > vl {
                     return Err(Error::OUT_OF_RANGE);
                 }
                 if prot & WRITE != 0 {
