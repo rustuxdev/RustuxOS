@@ -1,0 +1,8 @@
+# RustuxOS userspace: static no_std executables for the Rustux kernel
+# (x86_64 Linux ABI). No libc, no interpreter — the kernel maps the ELF
+# segments directly.
+[target.x86_64-unknown-none]
+rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "relocation-model=pie", "-C", "force-unwind-tables=no"]
+
+[alias]
+xtask = "run --package xtask --target x86_64-unknown-linux-gnu --"

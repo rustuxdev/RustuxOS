@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["xtask", "rt", "user/hello"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Pure libraries consumed from the upstream vibeOS checkout (MIT, DimitriFourny).
+# They are no_std + alloc and carry no OS glue, so they build unchanged for
+# x86_64-unknown-none. Only crates that need the userspace runtime are copied
+# into this workspace (rt, app, user/*) — everything else is a path dep.
+[workspace.dependencies]
+vibe-abi = { path = "vibeOS/libs/abi" }
+vibe-gfx = { path = "vibeOS/libs/gfx" }
+vibe-ui = { path = "vibeOS/libs/ui" }
+vibe-proto = { path = "vibeOS/libs/proto" }
+vibe-wm = { path = "vibeOS/libs/wm" }
+vibe-term = { path = "vibeOS/libs/term" }
+vibe-fs = { path = "vibeOS/libs/fs" }
+vibe-fdt = { path = "vibeOS/libs/fdt" }
+vibe-http = { path = "vibeOS/libs/http" }
+vibe-html = { path = "vibeOS/libs/html" }
+vibe-json = { path = "vibeOS/libs/json" }
+vibe-agent = { path = "vibeOS/libs/agent" }
+vibe-net = { path = "vibeOS/libs/net" }
+vibe-crypto = { path = "vibeOS/libs/crypto" }
+vibe-ssh = { path = "vibeOS/libs/ssh" }
+vibe-tls = { path = "vibeOS/libs/tls" }
+vibe-flate = { path = "vibeOS/libs/flate" }
+vibe-archive = { path = "vibeOS/libs/archive" }
+vibe-text = { path = "vibeOS/libs/text" }
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

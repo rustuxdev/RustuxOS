@@ -1,0 +1,309 @@
+//! xtask: build, image packing and QEMU runs for RustuxOS.
+//!
+//! ```text
+//! cargo xtask build     build the userland for x86_64-unknown-none
+//! cargo xtask image     build + pack the initrd (cpio) and the ESP disk image
+//! cargo xtask run       build + image + boot in QEMU (serial on stdio)
+//! cargo xtask test      run, expecting the boot marker in the serial output
+//! ```
+//!
+//! The kernel comes from the Rustux checkout (RUSTUX env var, default
+//! ~/linux-rust): either its prebuilt release kernel.efi or a fresh `make` there.
+
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap()
+}
+
+fn rustux() -> PathBuf {
+    env::var("RUSTUX").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/home/zorin/linux-rust"))
+}
+
+fn target_dir() -> PathBuf {
+    root().join("target/x86_64-unknown-none/release")
+}
+
+fn out_dir() -> PathBuf {
+    root().join("target/image")
+}
+
+fn run_cmd(c: &mut Command) -> ExitStatus {
+    eprintln!("+ {:?}", c);
+    c.status().expect("spawn failed")
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("xtask: {msg}");
+    std::process::exit(1)
+}
+
+/// Programs installed into the image as /bin/<name> (and /init).
+fn userland_bins() -> Vec<&'static str> {
+    vec!["hello"]
+}
+
+fn build() {
+    let bins = userland_bins();
+    let mut args = vec!["build", "--release", "--target", "x86_64-unknown-none"];
+    for b in &bins {
+        args.push("-p");
+        args.push(b);
+    }
+    let st = run_cmd(Command::new("cargo").args(&args).current_dir(root()));
+    if !st.success() {
+        die("userland build failed");
+    }
+}
+
+/// Writes a newc cpio archive of `entries` (name -> bytes) to `out`.
+fn write_cpio(out: &Path, entries: &[(String, Vec<u8>)]) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut ino: u32 = 1;
+    fn hdr(buf: &mut Vec<u8>, ino: u32, mode: u32, size: u32, name: &str) {
+        // newc fields: ino, mode, uid, gid, nlink, mtime, filesize,
+        // devmajor, devminor, rdevmajor, rdevminor, namesize, check
+        let fields = [
+            ino, mode, 0, 0, 1, 0, size, 0, 1, 0, 0, (name.len() + 1) as u32, 0,
+        ];
+        // magic + 13 fields, 8 hex digits each
+        let mut h = String::from("070701");
+        for f in fields {
+            h.push_str(&format!("{:08x}", f));
+        }
+        buf.extend_from_slice(h.as_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        // pad to 4 from the start of the header (110 bytes + name)
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+    for (name, data) in entries {
+        let mode = if name == "init" || name.starts_with("bin/") {
+            0o100755
+        } else {
+            0o100644
+        };
+        hdr(&mut buf, ino, mode, data.len() as u32, name);
+        ino += 1;
+        buf.extend_from_slice(data);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+    hdr(&mut buf, 0, 0, 0, "TRAILER!!!");
+    while buf.len() % 512 != 0 {
+        buf.push(0);
+    }
+    fs::write(out, &buf).expect("write initrd");
+}
+
+fn kernel_efi() -> PathBuf {
+    let k = rustux().join("target/x86_64-unknown-uefi/release/kernel.efi");
+    if !k.exists() {
+        eprintln!("kernel.efi missing, building Rustux kernel...");
+        let st = run_cmd(Command::new("make").arg("-j8").current_dir(rustux()));
+        if !st.success() {
+            die("kernel build failed");
+        }
+    }
+    if !k.exists() {
+        die("kernel.efi still missing after build");
+    }
+    k
+}
+
+fn image() {
+    build();
+    let out = out_dir();
+    fs::create_dir_all(&out).unwrap();
+
+    // ---- initrd: /init + /bin/* ----
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let hello = fs::read(target_dir().join("hello")).expect("hello binary");
+    entries.push(("init".to_string(), hello.clone()));
+    for b in userland_bins() {
+        let data = fs::read(target_dir().join(b)).expect("userland binary");
+        entries.push((format!("bin/{b}"), data));
+    }
+    // The kernel's nvdriver firmware selftests need these blobs in the
+    // initrd regardless of what userland we boot.
+    for (src, arc) in [
+        ("kernel/user/gsp-test.bin", "nvidia/ga102/gsp-test.bin"),
+        ("kernel/user/gsp-big.bin", "nvidia/ga102/gsp-big.bin"),
+    ] {
+        let data = fs::read(linux_rust().join(src))
+            .unwrap_or_else(|e| die(&format!("{src}: {e}")));
+        entries.push((arc.to_string(), data));
+    }
+    let initrd = out.join("initrd.cpio");
+    write_cpio(&initrd, &entries);
+
+    // ---- crc32 the kernel's loader verifies ----
+    let crc = crc32(&fs::read(&initrd).unwrap());
+    fs::write(out.join("initrd.crc"), format!("{crc:08x}\n")).unwrap();
+
+    // ---- ESP image: superfloppy FAT, the layout `make run` boots in Rustux ----
+    let esp = out.join("esp.img");
+    let st = run_cmd(Command::new("dd")
+        .arg("if=/dev/zero")
+        .arg(format!("of={}", esp.display()))
+        .args(["bs=1M", "count=192"]));
+    if !st.success() {
+        die("dd failed");
+    }
+    let mkfs_out = Command::new("mformat")
+        .arg("-i")
+        .arg(&esp)
+        .arg("::")
+        .output()
+        .expect("mformat spawn");
+    if !mkfs_out.status.success() {
+        die(&format!("mformat failed: {}", String::from_utf8_lossy(&mkfs_out.stderr)));
+    }
+    for dir in ["::/EFI", "::/EFI/BOOT"] {
+        let st = run_cmd(Command::new("mmd").arg("-i").arg(&esp).arg(dir));
+        if !st.success() {
+            die("mmd failed (ESP dirs)");
+        }
+    }
+    let copies = [
+        (kernel_efi(), "::/EFI/BOOT/BOOTX64.EFI"),
+        (initrd.clone(), "::/initrd.cpio"),
+        (out.join("initrd.crc"), "::/initrd.crc"),
+    ];
+    for (src, dst) in copies {
+        let st = run_cmd(Command::new("mcopy")
+            .arg("-i")
+            .arg(&esp)
+            .arg(&src)
+            .arg(dst));
+        if !st.success() {
+            die("mcopy failed");
+        }
+    }
+    eprintln!("image: {}", esp.display());
+}
+
+/// crc32 (IEEE) — the kernel checks the initrd against this.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = !0;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb88320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+// QEMU hardware profile mirrors the Rustux Makefile `run` target: the
+// kernel's boot selftests probe for real devices (NVMe for the MSI-X
+// decode proof, e1000e, virtio-net, ...). Disk images are the kernel
+// repo's own test artifacts, attached read-only/copy-on-write via
+// -snapshot.
+fn linux_rust() -> PathBuf {
+    PathBuf::from(env::var("LINUX_RUST").unwrap_or_else(|_| "/home/zorin/linux-rust".into()))
+}
+
+fn qemu_base(c: &mut Command) {
+    let esp = out_dir().join("esp.img");
+    let ovmf = env::var("OVMF").unwrap_or_else(|_| "/usr/share/ovmf/OVMF.fd".into());
+    let lr = linux_rust();
+    let virtio = lr.join("kernel/src/virtio_test.img");
+    let gpt = lr.join("kernel/src/gpt_test.img");
+    let cdrom = lr.join("kernel/src/cdtest.iso");
+    let rom = lr.join("roms/test-rom.bin");
+    c.args([
+        "-machine", "q35",
+        "-m", "1G",
+        "-smp", "4",
+        "-cpu", "qemu64,+rdrand,+smep,+umip",
+        "-bios", &ovmf,
+        "-drive",
+    ]);
+    c.arg(format!("file={},format=raw,if=ide", esp.display()));
+    c.arg("-drive");
+    c.arg(format!("file={},format=raw,media=cdrom,if=ide,index=2", cdrom.display()));
+    c.arg("-drive");
+    c.arg(format!("file={},format=raw,if=virtio", virtio.display()));
+    c.arg("-drive");
+    c.arg(format!("file={},format=raw,if=none,id=nvm0", virtio.display()));
+    c.arg("-drive");
+    c.arg(format!("file={},format=raw,if=none,id=nvm1", virtio.display()));
+    c.arg("-drive");
+    c.arg(format!("file={},format=raw,if=none,id=nvm2", gpt.display()));
+    c.args([
+        "-device", "nvme,id=nvme0,serial=nv0",
+        "-device", "nvme-ns,drive=nvm0,nsid=1",
+        "-device", "nvme-ns,drive=nvm1,nsid=2",
+        "-device", "nvme-ns,drive=nvm2,nsid=3",
+        "-netdev", "user,id=n0",
+    ]);
+    c.arg("-device");
+    c.arg(format!("e1000e,netdev=n0,romfile={}", rom.display()));
+    c.args([
+        "-netdev", "user,id=n1",
+        "-device", "virtio-net-pci-non-transitional,netdev=n1",
+        "-device", "virtio-rng-pci",
+        "-device", "virtio-keyboard-pci",
+        "-device", "virtio-tablet-pci",
+        "-snapshot",
+        "-serial", "stdio",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-no-reboot",
+    ]);
+}
+
+fn qemu(args: &[&str]) -> ExitStatus {
+    let mut c = Command::new("qemu-system-x86_64");
+    qemu_base(&mut c);
+    c.args(args);
+    run_cmd(&mut c)
+}
+
+fn run() {
+    image();
+    qemu(&["-display", "none"]);
+}
+
+fn test_boot() {
+    image();
+    eprintln!("test: booting, expecting the hello marker within 30s...");
+    let mut c = Command::new("timeout");
+    c.arg("30").arg("qemu-system-x86_64");
+    qemu_base(&mut c);
+    c.args(["-display", "none"]);
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = c.output().expect("qemu spawn");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if text.contains("hello from RustuxOS userland!") {
+        eprintln!("boot test: PASS");
+    } else {
+        eprintln!("boot test: FAIL — marker missing. output tail:\n{}", &text[text.len().saturating_sub(4000)..]);
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let mut it = env::args().skip(1);
+    match it.next().as_deref() {
+        Some("build") => build(),
+        Some("image") => image(),
+        Some("run") => run(),
+        Some("test") => test_boot(),
+        _ => {
+            eprintln!("usage: cargo xtask [build|image|run|test]");
+            std::process::exit(2);
+        }
+    }
+}
+
+// silence unused warning for the helper used in older flows
+#[allow(dead_code)]
+fn _unused(_: &mut dyn Write) {}

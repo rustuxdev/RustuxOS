@@ -1,0 +1,5 @@
+# Upstream reference checkout — path-dep source, not part of this repo.
+vibeOS/
+
+/target
+**/*.rs.bk

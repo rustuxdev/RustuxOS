@@ -1,0 +1,253 @@
+//! Memory objects and mappings.
+//!
+//! Linux has no fd-less memory object, so a VMO here is memory this process mapped
+//! anonymously (local) or a descriptor of memory owned by another process (remote, received
+//! over a channel — the compositor's window buffers). Local VMOs are read and written
+//! directly; remote memory is read with `process_vm_readv`, which is how the compositor
+//! copies client pixels on commit (the `vibe-wm` engine only ever reads client memory
+//! through the glue's `ClientMemory` at commit time, so the copy is the same snapshot
+//! semantics vibeOS has).
+
+use vibe_abi::{VmoInfo, info, obj, vm};
+
+use crate::error::{Error, Result};
+use crate::handle::{AsHandle, Backing, Handle, backing_of, object_info};
+use crate::sys;
+
+/// A virtual memory object.
+#[derive(Debug)]
+pub struct Vmo(Handle);
+
+/// `Vmo::map` protection flags.
+pub use vibe_abi::vm::{EXEC, READ, WRITE};
+
+impl Vmo {
+    /// Anonymous zero-filled memory of `size` bytes (rounded up to pages).
+    pub fn create(size: usize) -> Result<Vmo> {
+        if size == 0 || size > vibe_abi::limits::VMO_MAX {
+            return Err(Error::INVALID);
+        }
+        let len = size.next_multiple_of(4096);
+        let p = sys::mmap_anon(len)?;
+        let h = crate::handle::register(
+            obj::VMO,
+            Backing::VmoLocal {
+                ptr: p as usize,
+                len,
+            },
+        )?;
+        Ok(Vmo(h))
+    }
+
+    pub fn from_handle(h: Handle) -> Self {
+        Vmo(h)
+    }
+
+    pub fn into_handle(self) -> Handle {
+        self.0
+    }
+
+    pub fn info(&self) -> Result<VmoInfo> {
+        object_info(self.0.raw(), info::VMO)
+    }
+
+    pub fn size(&self) -> Result<usize> {
+        self.info().map(|i| i.size as usize)
+    }
+
+    /// Memory descriptor of a local VMO for a channel transfer or a snapshot read:
+    /// (pid, addr, len).
+    pub(crate) fn descriptor(&self) -> Result<(u64, u64, u64)> {
+        match backing_of(self.0.raw())? {
+            (obj::VMO, Backing::VmoLocal { ptr, len }) => {
+                Ok((crate::start::pid(), ptr as u64, len as u64))
+            }
+            (obj::VMO, Backing::VmoRemote { pid, addr, len }) => Ok((pid, addr, len)),
+            _ => Err(Error::WRONG_TYPE),
+        }
+    }
+
+    /// Reads `dst.len()` bytes at `offset` of this VMO, wherever it lives. This is the
+    /// compositor's pixel path for client surfaces.
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        match backing_of(self.0.raw())? {
+            (obj::VMO, Backing::VmoLocal { ptr, len }) => {
+                if offset + dst.len() > len {
+                    return Err(Error::OUT_OF_RANGE);
+                }
+                // SAFETY: the range is inside our own mapping.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (ptr + offset) as *const u8,
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
+                }
+                Ok(())
+            }
+            (obj::VMO, Backing::VmoRemote { pid, addr, len }) => {
+                if offset as u64 + dst.len() as u64 > len {
+                    return Err(Error::OUT_OF_RANGE);
+                }
+                // process_vm_readv iovecs
+                #[repr(C)]
+                struct IOVec {
+                    base: u64,
+                    len: u64,
+                }
+                let local = IOVec {
+                    base: dst.as_mut_ptr() as u64,
+                    len: dst.len() as u64,
+                };
+                let remote = IOVec {
+                    base: addr + offset as u64,
+                    len: dst.len() as u64,
+                };
+                let n = sys::process_vm_readv(
+                    pid,
+                    &local as *const IOVec as u64,
+                    1,
+                    &remote as *const IOVec as u64,
+                    1,
+                )?;
+                if n as usize != dst.len() {
+                    return Err(Error::IO);
+                }
+                Ok(())
+            }
+            _ => Err(Error::WRONG_TYPE),
+        }
+    }
+
+    /// Maps `len` bytes from `offset` with `prot` (`READ | WRITE | EXEC`, never W and X).
+    ///
+    /// A local VMO is already memory of this process, so the mapping is a borrow of its
+    /// pages (dropping it unmaps nothing). A remote VMO cannot be mapped — Linux shared
+    /// memory cannot attach another process's anonymous memory — so the mapping is a fresh
+    /// private copy taken now (a snapshot; commits after it are not visible). The compositor
+    /// does not use this: it reads through `read_at` at commit time.
+    pub fn map(&self, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
+        match backing_of(self.0.raw())? {
+            (obj::VMO, Backing::VmoLocal { ptr, len: vl }) => {
+                if offset + len > vl {
+                    return Err(Error::OUT_OF_RANGE);
+                }
+                if prot & WRITE != 0 {
+                    // writable is fine — it's our own memory either way
+                }
+                Ok(Mapping {
+                    addr: ptr + offset,
+                    len: len.next_multiple_of(vm::PAGE_SIZE).min(vl - offset),
+                    owned: false,
+                })
+            }
+            (obj::VMO, Backing::VmoRemote { .. }) => {
+                let plen = len.next_multiple_of(vm::PAGE_SIZE);
+                let p = sys::mmap_anon(plen)?;
+                let slice = core::ptr::slice_from_raw_parts_mut(p, plen);
+                // SAFETY: fresh mapping of plen bytes.
+                let dst = unsafe { &mut *slice };
+                if let Err(e) = self.read_at(offset, &mut dst[..len.min(plen)]) {
+                    let _ = sys::munmap(p, plen);
+                    return Err(e);
+                }
+                Ok(Mapping {
+                    addr: p as usize,
+                    len: plen,
+                    owned: true,
+                })
+            }
+            _ => Err(Error::WRONG_TYPE),
+        }
+    }
+
+    /// Maps at exactly `addr` (must be free). Only meaningful for file mappings; unsupported
+    /// for VMOs here — kept for API compatibility.
+    pub fn map_fixed(&self, _addr: usize, _offset: usize, _len: usize, _prot: u32) -> Result<Mapping> {
+        Err(Error::UNSUPPORTED)
+    }
+}
+
+impl AsHandle for Vmo {
+    fn as_handle(&self) -> &Handle {
+        &self.0
+    }
+}
+
+/// A mapped range; unmapped on drop if it is an owned copy.
+#[derive(Debug)]
+pub struct Mapping {
+    addr: usize,
+    len: usize,
+    owned: bool,
+}
+
+impl Mapping {
+    pub fn addr(&self) -> usize {
+        self.addr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.addr as *const u8
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.addr as *mut u8
+    }
+
+    /// # Safety
+    /// The memory may be shared with other mappings/processes: the caller must ensure nobody
+    /// writes it while the slice is alive (or accept racy contents of plain bytes).
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: the range is mapped readable for the lifetime of `self`.
+        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) }
+    }
+
+    /// # Safety
+    /// As [`as_slice`](Self::as_slice), and the mapping must be writable.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
+        // SAFETY: guaranteed by the caller.
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
+    }
+
+    pub fn protect(&self, prot: u32) -> Result<()> {
+        if !self.owned {
+            return Err(Error::UNSUPPORTED);
+        }
+        let mut p = 0u64;
+        if prot & READ != 0 {
+            p |= sys::PROT_READ;
+        }
+        if prot & WRITE != 0 {
+            p |= sys::PROT_WRITE;
+        }
+        if prot & EXEC != 0 {
+            p |= sys::PROT_EXEC;
+        }
+        sys::mprotect(self.addr as *mut u8, self.len, p)
+    }
+
+    /// Keeps the mapping forever.
+    pub fn leak(self) -> (usize, usize) {
+        let r = (self.addr, self.len);
+        core::mem::forget(self);
+        r
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = sys::munmap(self.addr as *mut u8, self.len);
+        }
+    }
+}

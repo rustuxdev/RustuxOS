@@ -1,0 +1,17 @@
+[package]
+name = "vibe-rt"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "vibe_rt"
+crate-type = ["rlib"]
+
+[features]
+default = []
+
+[dependencies]
+vibe-abi.workspace = true
+vibe-crypto.workspace = true
+vibe-http.workspace = true
+vibe-tls.workspace = true

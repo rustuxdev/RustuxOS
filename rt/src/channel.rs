@@ -1,0 +1,359 @@
+//! Channels: message pipes carrying bytes and handles.
+//!
+//! A vibeOS channel is a kernel object; here it is an `AF_UNIX`/`SOCK_SEQPACKET` socketpair —
+//! seqpacket preserves message boundaries, which is the channel model. Handles travel two
+//! ways: fd-backed objects as real file descriptors in a `SCM_RIGHTS` control message, and
+//! VMOs as memory descriptors `(pid, addr, len)` inside the message bytes (Linux has no
+//! fd-less shareable memory object; see `crate::vmo`). The envelope is added and stripped
+//! here, so `vibe-proto` and every application see exactly the vibeOS channel semantics.
+
+use alloc::vec::Vec;
+
+use vibe_abi::{limits, obj, signals};
+
+use crate::error::{Error, Result};
+use crate::handle::{AsHandle, Backing, Handle, backing_of};
+use crate::msg::{Decoder, Encoder, Message};
+use crate::sys;
+use crate::time::Instant;
+
+const AF_UNIX: u64 = 1;
+const SOCK_SEQPACKET: u64 = 5;
+const SOCK_CLOEXEC: u64 = 0o2000000;
+const MSG_DONTWAIT: u64 = 0x40;
+const MSG_CMSG_CLOEXEC: u64 = 0x40000000;
+const SCM_RIGHTS: u32 = 1;
+const SOL_SOCKET: u32 = 1;
+
+const WIRE_MAGIC: u32 = 0x564d_5347; // "VMSG"
+const KIND_FD: u32 = 1;
+const KIND_VMO: u32 = 2;
+
+/// Wire header: magic, payload bytes, handle count.
+const HDR_LEN: usize = 12;
+/// Per-handle wire descriptor: kind, obj_type, aux0..aux2.
+const DESC_LEN: usize = 4 + 4 + 8 * 3;
+/// Most bytes a wire message can take.
+const WIRE_MAX: usize = HDR_LEN + DESC_LEN * limits::MSG_HANDLES_MAX + limits::MSG_BYTES_MAX;
+
+/// One endpoint of a channel.
+#[derive(Debug)]
+pub struct Channel(Handle);
+
+#[repr(C)]
+struct IOVec {
+    base: u64,
+    len: u64,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: u64,
+    namelen: u32,
+    _pad: u32,
+    iov: u64,
+    iovlen: u64,
+    control: u64,
+    controllen: u64,
+    flags: u32,
+    _pad2: u32,
+}
+
+fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
+    let iov = IOVec {
+        base: data.as_ptr() as u64,
+        len: data.len() as u64,
+    };
+    // Control buffer: one cmsghdr (16 bytes) + up to 16 fds.
+    let mut cbuf = [0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8];
+    let controllen = if fds.is_empty() { 0 } else { 16 + 4 * fds.len() };
+    let mut msg = MsgHdr {
+        name: 0,
+        namelen: 0,
+        _pad: 0,
+        iov: &iov as *const IOVec as u64,
+        iovlen: 1,
+        control: if fds.is_empty() { 0 } else { cbuf.as_mut_ptr() as u64 },
+        controllen: controllen as u64,
+        flags: 0,
+        _pad2: 0,
+    };
+    if !fds.is_empty() {
+        // SAFETY: cbuf layout — cmsg_len (u64), cmsg_level (u32), cmsg_type (u32), then the
+        // fd array. All writes stay inside cbuf.
+        unsafe {
+            let p = cbuf.as_mut_ptr();
+            (p as *mut u64).write(controllen as u64);
+            (p.add(8) as *mut u32).write(SOL_SOCKET);
+            (p.add(12) as *mut u32).write(SCM_RIGHTS);
+            let fdarr = p.add(16) as *mut u32;
+            for (i, &f) in fds.iter().enumerate() {
+                fdarr.add(i).write(f as u32);
+            }
+        }
+    }
+    let r = sys::sendmsg(fd, &mut msg as *mut MsgHdr as u64, MSG_DONTWAIT);
+    match r {
+        Ok(_) => Ok(()),
+        Err(Error::PEER_CLOSED) => Err(Error::PEER_CLOSED),
+        Err(e) => Err(e),
+    }
+}
+
+/// Receives one message. Returns (payload_len, fds, truncated_or_bad).
+fn recv_with_fds(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
+    let mut iov = IOVec {
+        base: buf.as_mut_ptr() as u64,
+        len: buf.len() as u64,
+    };
+    let mut cbuf = [0u8; 16 + 4 * limits::MSG_HANDLES_MAX + 8];
+    let mut msg = MsgHdr {
+        name: 0,
+        namelen: 0,
+        _pad: 0,
+        iov: &mut iov as *mut IOVec as u64,
+        iovlen: 1,
+        control: cbuf.as_mut_ptr() as u64,
+        controllen: cbuf.len() as u64,
+        flags: 0,
+        _pad2: 0,
+    };
+    let n = sys::recvmsg(fd, &mut msg as *mut MsgHdr as u64, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)?;
+    if n == 0 {
+        return Err(Error::PEER_CLOSED);
+    }
+    let mut fds = Vec::new();
+    if msg.controllen >= 16 {
+        // SAFETY: the kernel wrote a cmsghdr chain inside cbuf.
+        unsafe {
+            let p = cbuf.as_ptr();
+            let cmsg_len = (p as *const u64).read() as usize;
+            let level = (p.add(8) as *const u32).read();
+            let typ = (p.add(12) as *const u32).read();
+            if level == SOL_SOCKET && typ == SCM_RIGHTS && cmsg_len >= 16 {
+                let nfd = (cmsg_len - 16) / 4;
+                let fdarr = p.add(16) as *const u32;
+                for i in 0..nfd.min(limits::MSG_HANDLES_MAX) {
+                    fds.push(fdarr.add(i).read() as u64);
+                }
+            }
+        }
+    }
+    Ok((n as usize, fds))
+}
+
+impl Channel {
+    /// A connected pair.
+    pub fn create() -> Result<(Channel, Channel)> {
+        let mut fds = [0u64; 2];
+        let mut raw = [0i32; 2];
+        sys::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, raw.as_mut_ptr() as u64)?;
+        fds[0] = raw[0] as u64;
+        fds[1] = raw[1] as u64;
+        let a = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: fds[0], aux: 0 })?;
+        let b = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: fds[1], aux: 0 })?;
+        Ok((Channel(a), Channel(b)))
+    }
+
+    pub fn from_handle(h: Handle) -> Self {
+        Channel(h)
+    }
+
+    pub fn into_handle(self) -> Handle {
+        self.0
+    }
+
+    /// Queues a message. On success the handles are moved (the vector is emptied); on error
+    /// they stay in `handles` so the caller can retry.
+    pub fn write(&self, data: &[u8], handles: &mut Vec<Handle>) -> Result<()> {
+        Self::write_raw(self.0.raw(), data, handles)
+    }
+
+    pub(crate) fn write_raw(h: u32, data: &[u8], handles: &mut Vec<Handle>) -> Result<()> {
+        if data.len() > limits::MSG_BYTES_MAX || handles.len() > limits::MSG_HANDLES_MAX {
+            return Err(Error::TOO_BIG);
+        }
+        let fd = crate::handle::fd_of(h)?;
+        // Build the wire envelope.
+        let mut wire: Vec<u8> = Vec::with_capacity(HDR_LEN + handles.len() * DESC_LEN + data.len());
+        let mut fds: Vec<u64> = Vec::new();
+        let mut descs: Vec<u8> = Vec::new();
+        for hh in handles.iter() {
+            let (obj_type, backing) = backing_of(hh.raw())?;
+            let (kind, a0, a1, a2) = match backing {
+                Backing::Fd { fd: hfd, aux } => {
+                    fds.push(hfd);
+                    (KIND_FD, aux, 0, 0)
+                }
+                Backing::VmoLocal { ptr, len } => {
+                    (KIND_VMO, ptr as u64, len as u64, crate::start::pid())
+                }
+                Backing::VmoRemote { pid, addr, len } => (KIND_VMO, addr, len, pid),
+                Backing::Free => return Err(Error::BAD_HANDLE),
+            };
+            descs.extend_from_slice(&kind.to_le_bytes());
+            descs.extend_from_slice(&obj_type.to_le_bytes());
+            descs.extend_from_slice(&a0.to_le_bytes());
+            descs.extend_from_slice(&a1.to_le_bytes());
+            descs.extend_from_slice(&a2.to_le_bytes());
+        }
+        wire.extend_from_slice(&WIRE_MAGIC.to_le_bytes());
+        wire.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&(handles.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&descs);
+        wire.extend_from_slice(data);
+        send_with_fds(fd, &wire, &fds)?;
+        for h in handles.drain(..) {
+            // Now owned by the message.
+            let _ = h.into_raw();
+        }
+        Ok(())
+    }
+
+    /// Writes, waiting while the peer's queue is full.
+    pub fn write_blocking(&self, data: &[u8], handles: &mut Vec<Handle>) -> Result<()> {
+        loop {
+            match self.write(data, handles) {
+                Err(Error::SHOULD_WAIT) => {
+                    self.0
+                        .wait(signals::WRITABLE | signals::PEER_CLOSED, None)?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Non-blocking read into `buf` (resized to the message) and `handles` (replaced).
+    /// `SHOULD_WAIT` if empty, `PEER_CLOSED` if empty and the peer is gone.
+    pub fn read(&self, buf: &mut Vec<u8>, handles: &mut Vec<Handle>) -> Result<()> {
+        Self::read_raw(self.0.raw(), buf, handles)
+    }
+
+    pub(crate) fn read_raw(h: u32, buf: &mut Vec<u8>, handles: &mut Vec<Handle>) -> Result<()> {
+        let fd = crate::handle::fd_of(h)?;
+        if buf.capacity() < WIRE_MAX {
+            buf.reserve(WIRE_MAX - buf.len());
+        }
+        let cap = buf.capacity();
+        buf.resize(cap.min(WIRE_MAX), 0);
+        let (n, fds) = match recv_with_fds(fd, buf) {
+            Ok(r) => r,
+            Err(e) => {
+                buf.clear();
+                return Err(e);
+            }
+        };
+        if n < HDR_LEN {
+            buf.clear();
+            return Err(Error::IO);
+        }
+        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let nh = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        if magic != WIRE_MAGIC
+            || nh > limits::MSG_HANDLES_MAX
+            || HDR_LEN + nh * DESC_LEN + payload_len > n
+        {
+            buf.clear();
+            return Err(Error::IO);
+        }
+        // Parse descriptors.
+        handles.clear();
+        let mut fd_idx = 0usize;
+        let mut ok = true;
+        for i in 0..nh {
+            let base = HDR_LEN + i * DESC_LEN;
+            let kind = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
+            let obj_type = u32::from_le_bytes(buf[base + 4..base + 8].try_into().unwrap());
+            let a0 = u64::from_le_bytes(buf[base + 8..base + 16].try_into().unwrap());
+            let a1 = u64::from_le_bytes(buf[base + 16..base + 24].try_into().unwrap());
+            let a2 = u64::from_le_bytes(buf[base + 24..base + 32].try_into().unwrap());
+            let backing = match kind {
+                KIND_FD => {
+                    if fd_idx >= fds.len() {
+                        ok = false;
+                        break;
+                    }
+                    let f = fds[fd_idx];
+                    fd_idx += 1;
+                    Backing::Fd { fd: f, aux: a0 }
+                }
+                KIND_VMO => Backing::VmoRemote {
+                    pid: a2,
+                    addr: a0,
+                    len: a1,
+                },
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            match crate::handle::register(obj_type, backing) {
+                Ok(hh) => handles.push(hh),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            handles.clear();
+            buf.clear();
+            return Err(Error::IO);
+        }
+        // Move the payload to the front.
+        let payload_start = HDR_LEN + nh * DESC_LEN;
+        // SAFETY: non-overlapping copy within buf is not guaranteed (ranges overlap when nh
+        // is small) — use copy within the same allocation via ptr::copy (allows overlap).
+        unsafe {
+            core::ptr::copy(
+                buf.as_ptr().add(payload_start),
+                buf.as_mut_ptr(),
+                payload_len,
+            );
+        }
+        buf.truncate(payload_len);
+        Ok(())
+    }
+
+    /// Blocking read (until a message arrives, the peer closes, or `deadline`).
+    pub fn recv(
+        &self,
+        buf: &mut Vec<u8>,
+        handles: &mut Vec<Handle>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        loop {
+            match self.read(buf, handles) {
+                Err(Error::SHOULD_WAIT) => {
+                    self.0
+                        .wait(signals::READABLE | signals::PEER_CLOSED, deadline)?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Encodes and sends a typed message.
+    pub fn send<M: Message>(&self, m: &M) -> Result<()> {
+        let mut e = Encoder::new();
+        m.encode(&mut e);
+        let (data, mut handles) = e.finish();
+        self.write_blocking(&data, &mut handles)
+    }
+
+    /// Receives and decodes a typed message (blocking).
+    pub fn receive<M: Message>(&self, deadline: Option<Instant>) -> Result<M> {
+        let mut buf = Vec::new();
+        let mut handles = Vec::new();
+        self.recv(&mut buf, &mut handles, deadline)?;
+        let mut d = Decoder::new(&buf, handles);
+        M::decode(&mut d)
+    }
+}
+
+impl AsHandle for Channel {
+    fn as_handle(&self) -> &Handle {
+        &self.0
+    }
+}
