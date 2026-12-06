@@ -211,6 +211,12 @@ pub fn register_fd_public(fd: u64) -> Result<Handle> {
     register(ot, Backing::Fd { fd, aux: 0 })
 }
 
+/// Like [`register_fd_public`] but with an explicit object type (a stand-in for a
+/// capability the port models differently, e.g. the root resource).
+pub fn register_fd_as(fd: u64, obj_type: u32) -> Result<Handle> {
+    register(obj_type, Backing::Fd { fd, aux: 0 })
+}
+
 /// The kernel-reported object type of a raw fd.
 fn backing_of_fd(fd: u64) -> Result<(u32, Backing)> {
     let ot = crate::sys::fd_obj_type(fd)?;
@@ -233,7 +239,7 @@ pub(crate) fn backing_of(raw: u32) -> Result<(u32, Backing)> {
 }
 
 /// The fd behind a handle, if fd-backed.
-pub(crate) fn fd_of(raw: u32) -> Result<u64> {
+pub fn fd_of(raw: u32) -> Result<u64> {
     match backing_of(raw)? {
         (_, Backing::Fd { fd, .. }) => Ok(fd),
         _ => Err(Error::WRONG_TYPE),

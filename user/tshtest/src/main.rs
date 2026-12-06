@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+use vibe_rt::handle::AsHandle;
 use vibe_rt::{println, process};
 
 vibe_rt::entry!(main);
@@ -37,8 +38,128 @@ fn run(cmd: &str, input: &vibe_rt::Handle, output: &vibe_rt::Handle) -> i32 {
     }
 }
 
+fn kprobe() {
+    // Bracket each compositor-style syscall group; the panic point names the culprit
+    // for the kernel team.
+    println!("kprobe: fb0 open");
+    let fb = vibe_rt::sys::openat(vibe_rt::sys::AT_FDCWD, b"/dev/fb0\0", 0, 0);
+    println!("kprobe: fb0 -> {:?}", fb.is_ok());
+    if let Ok(f) = fb {
+        println!("kprobe: fb0 lseek+write");
+        let _ = vibe_rt::sys::lseek(f, 0, 0);
+        let buf = [0u8; 64];
+        let _ = vibe_rt::sys::fd_write(f, &buf);
+        println!("kprobe: fb0 write ok");
+    }
+    println!("kprobe: evdev open");
+    let ev = vibe_rt::sys::openat(vibe_rt::sys::AT_FDCWD, b"/dev/input/event0\0", 0o4000, 0);
+    println!("kprobe: evdev -> {:?}", ev.is_ok());
+    if let Ok(e) = ev {
+        let mut b = [0u8; 16];
+        let _ = vibe_rt::sys::fd_read(e, &mut b);
+        println!("kprobe: evdev read attempted");
+    }
+    println!("kprobe: timerfd");
+    let t = vibe_rt::sysinfo::Timer::create();
+    println!("kprobe: timerfd -> {:?}", t.is_ok());
+    if let Ok(t) = &t {
+        let _ = t.set(Some(vibe_rt::time::Instant::after(vibe_rt::time::Duration::from_millis(10))));
+        println!("kprobe: timerfd armed");
+        let mut sink = [0u8; 8];
+        let traw = t.as_handle().raw();
+        if let Ok(fd) = vibe_rt::handle::fd_of(traw) {
+            let _ = vibe_rt::sys::fd_read(fd, &mut sink);
+        }
+        println!("kprobe: timerfd drained");
+    }
+    println!("kprobe: socketpair");
+    let pair = vibe_rt::channel::Channel::create();
+    println!("kprobe: socketpair -> {:?}", pair.is_ok());
+    if let Ok((a, b)) = pair {
+        println!("kprobe: scm_rights send");
+        if let Ok(h2) = vibe_rt::handle::register_fd_public(1) {
+            let mut hs = alloc::vec![h2];
+            let _ = a.write(b"x", &mut hs);
+            println!("kprobe: scm_rights sent");
+            let mut buf = alloc::vec![0u8; 64];
+            let mut rh = alloc::vec::Vec::new();
+            let _ = b.read(&mut buf, &mut rh);
+            println!("kprobe: scm_rights recv ok ({} handles)", rh.len());
+        }
+    }
+    println!("kprobe: listener");
+    let l = vibe_rt::service::register("kprobe");
+    println!("kprobe: listener -> {:?}", l.is_ok());
+    drop(l);
+    println!("kprobe: proc reads");
+    for f in ["/proc/meminfo\0", "/proc/uptime\0", "/proc/stat\0"] {
+        let mut buf = [0u8; 4096];
+        match vibe_rt::sys::openat(vibe_rt::sys::AT_FDCWD, f.as_bytes(), 0, 0) {
+            Ok(fd) => {
+                let n = vibe_rt::sys::fd_read(fd, &mut buf).unwrap_or(0);
+                println!("kprobe: {} -> {} bytes", &f[..f.len() - 1], n);
+                let _ = vibe_rt::sys::fd_close(fd);
+            }
+            Err(e) => println!("kprobe: {} -> {:?}", &f[..f.len() - 1], e),
+        }
+    }
+    println!("kprobe: big fb writes x20 (frame loop)");
+    if let Ok(f) = vibe_rt::sys::openat(vibe_rt::sys::AT_FDCWD, b"/dev/fb0\0", 0, 0) {
+        let big = alloc::vec![0x40u8; 1 << 20];
+        for i in 0..20 {
+            let _ = vibe_rt::sys::lseek(f, 0, 0);
+            let _ = vibe_rt::sys::fd_write(f, &big);
+            if i % 5 == 4 {
+                println!("kprobe: frame {}", i + 1);
+            }
+        }
+        let _ = vibe_rt::sys::fd_close(f);
+    }
+    println!("kprobe: vmo mmap + process_vm_readv");
+    match vibe_rt::vmo::Vmo::create(1 << 22) {
+        Ok(v) => {
+            println!("kprobe: vmo created");
+            match v.map(0, 1 << 22, vibe_rt::vmo::READ | vibe_rt::vmo::WRITE) {
+                Ok(m) => {
+                    println!("kprobe: vmo mapped");
+                    drop(m);
+                    println!("kprobe: vmo unmapped");
+                }
+                Err(e) => println!("kprobe: vmo map err {:?}", e),
+            }
+            let _ = v;
+        }
+        Err(e) => println!("kprobe: vmo create err {:?}", e),
+    }
+    println!("kprobe: fork+vm_readv");
+    let mut probe = alloc::vec![7u8; 4096];
+    probe[0] = 0x55;
+    match vibe_rt::sys::fork() {
+        Ok(0) => {
+            // Child: park briefly so the parent can read its memory, then exit.
+            vibe_rt::sys::nanosleep(200_000_000);
+            vibe_rt::sys::exit(0);
+        }
+        Ok(pid) => {
+            let mut out = [0u8; 8];
+            let n = vibe_rt::sys::process_vm_readv(
+                pid,
+                out.as_mut_ptr() as u64,
+                1,
+                probe.as_ptr() as u64,
+                1,
+            );
+            println!("kprobe: vm_readv -> {:?} ({:02x?})", n, &out[..4]);
+            let _ = vibe_rt::sys::wait4(pid, 0, 0, 0);
+        }
+        Err(e) => println!("kprobe: fork err {:?}", e),
+    }
+    println!("kprobe: done");
+}
+
 fn main() -> i32 {
     println!("tshtest: alive");
+    kprobe();
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;

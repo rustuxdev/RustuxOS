@@ -165,6 +165,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "init"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "monitor"
 version = "0.1.0"
 dependencies = [
