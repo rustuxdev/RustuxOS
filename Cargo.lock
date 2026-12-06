@@ -12,6 +12,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "calc"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
 name = "compositor"
 version = "0.1.0"
 dependencies = [
@@ -23,10 +33,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
+name = "files"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
 name = "hello"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
+]
+
+[[package]]
+name = "monitor"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-ui",
 ]
 
 [[package]]
@@ -93,6 +133,16 @@ version = "0.1.0"
 dependencies = [
  "vibe-gfx",
  "vibe-proto",
+ "vibe-ui",
+]
+
+[[package]]
+name = "widgets"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
  "vibe-ui",
 ]
 

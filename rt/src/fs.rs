@@ -111,6 +111,7 @@ fn stat_to_metadata(s: &LinuxStat) -> Metadata {
         mtime: (s.mtime as u64) * 1_000_000_000 + s.mtime_ns as u64,
         ino: s.ino,
         nlink: s.nlink as u32,
+        fs_id: s.dev,
     }
 }
 
@@ -181,6 +182,7 @@ pub struct Metadata {
     pub mtime: u64,
     pub ino: u64,
     pub nlink: u32,
+    pub fs_id: u64,
 }
 
 impl Metadata {

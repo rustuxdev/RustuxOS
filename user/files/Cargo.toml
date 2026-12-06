@@ -1,0 +1,21 @@
+[package]
+name = "files"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "files"
+test = false
+bench = false
+
+[lib]
+name = "files_core"
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-app = { path = "../../app" }

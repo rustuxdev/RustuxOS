@@ -44,7 +44,7 @@ fn die(msg: &str) -> ! {
 
 /// Programs installed into the image as /bin/<name> (and /init).
 fn userland_bins() -> Vec<&'static str> {
-    vec!["hello", "about"]  // compositor is packed as /init, not /bin
+    vec!["hello", "about", "widgets", "calc", "files", "editor"]  // compositor is packed as /init, not /bin
 }
 
 fn build() {

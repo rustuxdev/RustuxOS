@@ -1,0 +1,15 @@
+[package]
+name = "calc"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "calc"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-app = { path = "../../app" }
