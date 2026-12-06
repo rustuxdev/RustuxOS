@@ -60,12 +60,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "hprobe"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "monitor"
 version = "0.1.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
  "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
+name = "sh"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "terminal"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-term",
  "vibe-ui",
 ]
 
@@ -110,6 +135,13 @@ dependencies = [
  "vibe-crypto",
  "vibe-http",
  "vibe-tls",
+]
+
+[[package]]
+name = "vibe-term"
+version = "0.1.0"
+dependencies = [
+ "vibe-gfx",
 ]
 
 [[package]]

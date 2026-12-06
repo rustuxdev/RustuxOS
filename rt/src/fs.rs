@@ -112,6 +112,7 @@ fn stat_to_metadata(s: &LinuxStat) -> Metadata {
         ino: s.ino,
         nlink: s.nlink as u32,
         fs_id: s.dev,
+        alloc_bytes: (s.blocks as u64) * 512,
     }
 }
 
@@ -183,6 +184,7 @@ pub struct Metadata {
     pub ino: u64,
     pub nlink: u32,
     pub fs_id: u64,
+    pub alloc_bytes: u64,
 }
 
 impl Metadata {

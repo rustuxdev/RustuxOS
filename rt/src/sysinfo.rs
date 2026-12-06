@@ -216,12 +216,15 @@ pub fn poweroff(_resource: &Handle, reboot: bool) -> Result<()> {
 pub struct Timer(Handle);
 
 const TFD_CLOEXEC: u64 = 0o2000000;
+const TFD_NONBLOCK: u64 = 0o4000;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 impl Timer {
     pub fn create() -> Result<Timer> {
-        // timerfd_create(CLOCK_MONOTONIC=1, TFD_CLOEXEC)
-        let fd = sys::sys(283, 1, TFD_CLOEXEC, 0, 0, 0, 0)?;
+        // timerfd_create(CLOCK_MONOTONIC=1, TFD_CLOEXEC|TFD_NONBLOCK) — nonblocking so the
+        // stale-expiration drain in `set` returns EAGAIN on an empty (e.g. disarmed) timer
+        // instead of blocking until the next expiration (which may never come).
+        let fd = sys::sys(283, 1, TFD_CLOEXEC | TFD_NONBLOCK, 0, 0, 0, 0)?;
         let h = crate::handle::register(vibe_abi::obj::TIMER, Backing::Fd { fd, aux: 0 })?;
         Ok(Timer(h))
     }
@@ -243,7 +246,8 @@ impl Timer {
         // timerfd_settime(fd, TFD_TIMER_ABSTIME, &its, NULL)
         sys::sys(286, fd, TFD_TIMER_ABSTIME, its.as_ptr() as u64, 0, 0, 0)?;
         // A re-arm while the fd is already readable must clear it — drain like vibeOS
-        // clears SIGNALED.
+        // clears SIGNALED. The fd is O_NONBLOCK, so an empty (disarmed) timer returns
+        // SHOULD_WAIT instead of blocking until an expiration that may never come.
         let mut sink = [0u8; 8];
         let _ = sys::fd_read(fd, &mut sink);
         Ok(())

@@ -312,7 +312,9 @@ fn read_startup_record() {
             }
         };
         if let Ok(h) = crate::handle::register(e.obj_type, backing) {
-            STARTUP_HANDLES[i].store(h.raw(), Ordering::Relaxed);
+            // The table slot must outlive this scope: into_raw, not raw+drop (which would
+            // close the slot the instant the Handle goes out of scope).
+            STARTUP_HANDLES[i].store(h.into_raw(), Ordering::Relaxed);
             registered = i + 1;
         }
     }

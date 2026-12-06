@@ -758,3 +758,31 @@ pub fn getrandom(buf: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
+
+// ---- vibeOS syscall compatibility shims ----
+//
+// A few programs (sh) were written against the raw vibeOS syscall surface rather than the
+// typed wrappers. These map 1:1 onto the channel/handle machinery; they live here so the
+// call sites read like the originals.
+
+/// vibeOS `channel_write`: one message of bytes plus handles, non-blocking.
+pub fn channel_write(raw: u32, data: &[u8], handles: &[u32]) -> Result<()> {
+    // vibeOS copies the handles into the message — the sender keeps ownership — so
+    // duplicate before the (moving) write. sh only ever passes bytes today.
+    let mut hs = alloc::vec::Vec::new();
+    for &h in handles {
+        // SAFETY: the raw handle is the caller's live handle; the duplicate is a new
+        // owned reference, consumed by write_raw.
+        let owned = unsafe { crate::handle::Handle::from_raw(h) };
+        let dup = owned.duplicate(vibe_abi::rights::SAME);
+        let _ = owned.into_raw();
+        hs.push(dup?);
+    }
+    crate::channel::Channel::write_raw(raw, data, &mut hs)
+}
+
+/// vibeOS `file_seek`: positional move on a file handle (whence like POSIX: 0/1/2).
+pub fn file_seek(raw: u32, off: i64, whence: u32) -> Result<u64> {
+    let fd = crate::handle::fd_of(raw)?;
+    lseek(fd, off, whence as u64)
+}

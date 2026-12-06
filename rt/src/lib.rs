@@ -36,6 +36,7 @@ pub mod msg;
 pub mod process;
 pub mod random;
 pub mod secret;
+pub mod session;
 pub mod service;
 pub mod sysinfo;
 pub mod start;
@@ -47,4 +48,4 @@ pub mod tty;
 pub mod vmo;
 
 pub use error::{Error, Result};
-pub use handle::Handle;
+pub use handle::{AsHandle, Handle};
