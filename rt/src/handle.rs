@@ -119,7 +119,20 @@ impl Handle {
             Backing::VmoRemote { pid, addr, len } => {
                 register(obj_type, Backing::VmoRemote { pid, addr, len })
             }
-            Backing::VmoLocal { .. } => Err(Error::UNSUPPORTED),
+            Backing::VmoLocal { ptr, len } => {
+                // A duplicate of a local VMO is a non-owning descriptor of the same memory
+                // (the original handle owns the mapping; dropping it unmaps). This matches
+                // how the compositor will see it after a channel transfer, and carries the
+                // shared-memory lifetime caveat documented in vmo.rs.
+                register(
+                    obj_type,
+                    Backing::VmoRemote {
+                        pid: crate::start::pid(),
+                        addr: ptr as u64,
+                        len: len as u64,
+                    },
+                )
+            }
             Backing::Free => Err(Error::BAD_HANDLE),
         }
     }
@@ -446,11 +459,21 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
     for p in 0..nfds {
         // SAFETY: entries 0..nfds were initialised above and ppoll wrote revents.
         let pf = unsafe { fds[p].as_ptr().read() };
-        if pf.revents == 0 {
+        let item = map[p];
+        let mut obs = if pf.revents == 0 {
+            0
+        } else {
+            observed_of(obj_types[p], pf.revents)
+        };
+        // PRESENT_DONE is a level-triggered vibeOS kernel signal with no poll(2) twin: on
+        // this port presents are synchronous pwrite copies, so the signal is asserted
+        // whenever anyone asks — exactly like the kernel's "no present in flight" state.
+        if obj_types[p] == obj::DISPLAY && items[item].signals & signals::PRESENT_DONE != 0 {
+            obs |= signals::PRESENT_DONE;
+        }
+        if obs == 0 {
             continue;
         }
-        let item = map[p];
-        let obs = observed_of(obj_types[p], pf.revents);
         items[item].observed |= obs;
         if obs & items[item].signals != 0 {
             satisfied += 1;

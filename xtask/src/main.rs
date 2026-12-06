@@ -44,7 +44,7 @@ fn die(msg: &str) -> ! {
 
 /// Programs installed into the image as /bin/<name> (and /init).
 fn userland_bins() -> Vec<&'static str> {
-    vec!["hello"]  // compositor is packed as /init, not /bin
+    vec!["hello", "about"]  // compositor is packed as /init, not /bin
 }
 
 fn build() {
@@ -139,6 +139,12 @@ fn image() {
         let data = fs::read(PathBuf::from("vibeOS/assets/fonts").join(f))
             .unwrap_or_else(|e| die(&format!("font {f}: {e}")));
         entries.push((format!("fonts/{f}"), data));
+    }
+    // Desktop shell data, same paths as vibeOS (/etc/*).
+    for f in ["apps.conf", "hosts"] {
+        let data = fs::read(PathBuf::from("vibeOS/assets/etc").join(f))
+            .unwrap_or_else(|e| die(&format!("etc {f}: {e}")));
+        entries.push((format!("etc/{f}"), data));
     }
     // The kernel's nvdriver firmware selftests need these blobs in the
     // initrd regardless of what userland we boot.

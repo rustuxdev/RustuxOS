@@ -113,4 +113,13 @@ compatible, reusing as much of vibeOS as possible.
   desktop is keyboard-driven until then; input.rs already decodes
   all event types so pointer support activates with zero changes.
 - Framebuffer is a fixed-resolution CPU canvas: no mmap, no
-  modesetting — display writes go through pwrite of damage rects.
+  modesetting — display writes go through lseek+write of damage rows
+  (fbdev positional write; pwrite is block-device-only in the kernel).
+- fbcon fights the compositor: kernel log output renders/scrolls in
+  the same framebuffer and there is no KDSETMODE/graphics-mode control
+  yet (parallel kernel work). Until then display.rs repaints the full
+  screen each frame (INTERIM hack, marked in the code).
+- Kernel accept4 EINVALs SOCK_NONBLOCK ("no nonblocking sockets") —
+  use fcntl O_NONBLOCK on listener/accepted sockets instead.
+- newfstatat(AT_EMPTY_PATH) needs a valid pointer to an empty string,
+  not NULL, and every path syscall wants a NUL-terminated string.

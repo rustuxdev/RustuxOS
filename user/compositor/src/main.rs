@@ -673,8 +673,13 @@ impl Compositor {
         for _ in 0..8 {
             let (ch, pid) = match self.listener.try_accept() {
                 Ok(x) => x,
-                Err(_) => return,
+                Err(vibe_rt::Error::SHOULD_WAIT) => return,
+                Err(e) => {
+                    println!("compositor: accept: {:?}", e);
+                    return;
+                }
             };
+            println!("compositor: accepted pid {}", pid);
             if self.clients.len() >= MAX_CLIENTS {
                 println!("compositor: too many clients, refusing pid {}", pid);
                 continue;

@@ -758,6 +758,7 @@ pub struct DirEntry {
     pub name: String,
     pub kind: u32,
     pub size: u64,
+    pub mtime: u64,
 }
 
 impl DirEntry {
@@ -845,7 +846,15 @@ impl Iterator for ReadDir {
                 let p = path::join(&self.base, &name);
                 metadata(&p).map(|m| m.size).unwrap_or(0)
             };
-            return Some(Ok(DirEntry { name, kind, size }));
+            // getdents64 carries no timestamps — stat the entry for its mtime
+            // (failure is not fatal: a disappearing entry just shows 0).
+            let mut full = alloc::string::String::from(&*self.base);
+            if !full.ends_with('/') {
+                full.push('/');
+            }
+            full.push_str(&name);
+            let mtime = stat_path(&full, true).map(|s| (s.mtime as u64) * 1_000_000_000 + s.mtime_ns as u64).unwrap_or(0);
+            return Some(Ok(DirEntry { name, kind, size, mtime }));
         }
     }
 }

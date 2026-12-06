@@ -157,6 +157,17 @@ impl Display {
         let m = probe(fd)?;
         let sw = m.stride.min(stride as u32);
         let sh = m.height;
+        // INTERIM full-repaint: the kernel's fbcon writes/scrollers the same framebuffer
+        // with no way to suspend it from userspace yet (no KDSETMODE — kernel-side gap),
+        // tearing partial copies. Repaint everything until the kernel grows the control.
+        // Cost: one width*height*4 memcpy per presented frame.
+        let full = [Rect {
+            x: 0,
+            y: 0,
+            w: sw,
+            h: sh,
+        }];
+        let damage = core::slice::from_ref(&full[0]);
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         for r in damage.iter().take(RECTS_MAX) {
             if r.x >= sw || r.y >= sh {

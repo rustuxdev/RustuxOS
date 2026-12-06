@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtask", "rt", "user/hello", "user/compositor"]
+members = ["xtask", "rt", "app", "user/hello", "user/compositor", "user/about"]
 
 [workspace.package]
 version = "0.1.0"

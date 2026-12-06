@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "about"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
 name = "compositor"
 version = "0.1.0"
 dependencies = [
@@ -23,6 +32,16 @@ dependencies = [
 [[package]]
 name = "vibe-abi"
 version = "0.1.0"
+
+[[package]]
+name = "vibe-app"
+version = "0.1.0"
+dependencies = [
+ "vibe-gfx",
+ "vibe-proto",
+ "vibe-rt",
+ "vibe-ui",
+]
 
 [[package]]
 name = "vibe-crypto"

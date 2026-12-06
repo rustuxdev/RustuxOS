@@ -66,6 +66,11 @@ pub fn register(name: &str) -> Result<Listener> {
         let _ = sys::fd_close(fd);
         return Err(e);
     }
+    // Nonblocking: the compositor's accept loop must never park the desktop on a
+    // drained backlog (the kernel's accept4 refuses SOCK_NONBLOCK, so fcntl it is).
+    if let Ok(fl) = sys::fcntl(fd, sys::fcntl::F_GETFL, 0) {
+        let _ = sys::fcntl(fd, sys::fcntl::F_SETFL, fl | sys::open_flags::O_NONBLOCK);
+    }
     crate::handle::register(obj::CHANNEL, Backing::Fd { fd, aux: 0 }).map(Listener)
 }
 
@@ -87,8 +92,12 @@ impl Listener {
     /// Next pending connection without blocking: `(channel, client pid)`.
     pub fn try_accept(&self) -> Result<(Channel, u64)> {
         let fd = crate::handle::fd_of(self.0.raw())?;
-        let cfd = sys::accept4(fd, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK)
-            .map_err(|e| if e == Error::SHOULD_WAIT { e } else { e })?;
+        // SOCK_CLOEXEC only: the kernel refuses SOCK_NONBLOCK here (no nonblocking
+        // accept4); the accepted socket is made nonblocking below instead.
+        let cfd = sys::accept4(fd, 0, 0, SOCK_CLOEXEC)?;
+        if let Ok(fl) = sys::fcntl(cfd, sys::fcntl::F_GETFL, 0) {
+            let _ = sys::fcntl(cfd, sys::fcntl::F_SETFL, fl | sys::open_flags::O_NONBLOCK);
+        }
         // Peer credentials: pid is the first u32 of struct ucred.
         let mut ucred = [0u32; 3];
         let mut len = 12u32;
