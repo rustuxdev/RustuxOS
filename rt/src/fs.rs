@@ -219,6 +219,8 @@ pub struct FsStats {
     pub free_bytes: u64,
     pub avail_bytes: u64,
     pub read_only: bool,
+    /// Filesystem id (Linux `f_fsid`): equal ids are on the same filesystem.
+    pub fs_id: u64,
     pub name: String,
 }
 
@@ -719,6 +721,7 @@ pub fn statfs(path: &str) -> Result<FsStats> {
         free_bytes: st.bfree * bs,
         avail_bytes: st.bavail * bs,
         read_only: st.flags & 1 != 0, // ST_RDONLY
+        fs_id: (st.fsid[0] as u32 as u64) | ((st.fsid[1] as u32 as u64) << 32),
         name: String::from("linux"),
     })
 }

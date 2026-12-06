@@ -319,17 +319,39 @@ pub fn object_info<T: Copy>(h: u32, topic: u32) -> Result<T> {
     Ok(unsafe { v.assume_init() })
 }
 
-const POLLIN: u16 = 0x1;
+pub(crate) const POLLIN_RAW: u16 = 0x1;
+pub(crate) const POLLOUT_RAW: u16 = 0x4;
+pub(crate) const POLLERR_RAW: u16 = 0x8;
+pub(crate) const POLLHUP_RAW: u16 = 0x10;
+pub(crate) const POLLIN: u16 = POLLIN_RAW;
 const POLLOUT: u16 = 0x4;
 const POLLERR: u16 = 0x8;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 
 #[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: u16,
-    revents: u16,
+pub(crate) struct PollFd {
+    pub(crate) fd: i32,
+    pub(crate) events: u16,
+    pub(crate) revents: u16,
+}
+
+/// A poll event mask for net.rs: 1 = POLLIN, 2 = POLLOUT.
+pub(crate) fn poll_events_raw(kind: u32) -> u16 {
+    match kind {
+        1 => POLLIN_RAW,
+        2 => POLLOUT_RAW,
+        _ => 0,
+    }
+}
+
+/// A one-fd poll entry for net.rs's bounded waits.
+pub(crate) fn poll_fd_raw(fd: i32, events: u16) -> PollFd {
+    PollFd {
+        fd,
+        events,
+        revents: 0,
+    }
 }
 
 fn poll_events_for(obj_type: u32, sigs: u32) -> u16 {

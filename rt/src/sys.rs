@@ -158,7 +158,7 @@ pub(crate) mod errno {
 
 /// Maps a Linux errno to the vibeOS error model. Every boundary crossing goes through here
 /// so upper layers never see Linux errno values.
-fn errno_to_error(e: i64) -> Error {
+pub(crate) fn errno_to_error(e: i64) -> Error {
     use errno::*;
     let code = match e {
         EPERM | EACCES => vibe_abi::err::ACCESS,
@@ -580,6 +580,8 @@ pub fn pipe2(fds: u64, flags: u64) -> Result<()> {
 pub fn socketpair(domain: u64, typ: u64, proto: u64, fds: u64) -> Result<()> {
     sys(nr::SOCKETPAIR, domain, typ, proto, fds, 0, 0).map(|_| ())
 }
+
+pub const MSG_DONTWAIT: u64 = 0x40;
 
 pub fn sendmsg(fd: u64, msg: u64, flags: u64) -> Result<u64> {
     sys(nr::SENDMSG, fd, msg, flags, 0, 0, 0)

@@ -13,6 +13,7 @@ use vibe_abi::{ProcInfo, SysInfo, ThreadInfo};
 use crate::error::Result;
 use crate::handle::{AsHandle, Backing, Handle};
 use crate::sys;
+use crate::time::Duration;
 use crate::time::Instant;
 
 fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
@@ -227,6 +228,30 @@ impl Timer {
         let fd = sys::sys(283, 1, TFD_CLOEXEC | TFD_NONBLOCK, 0, 0, 0, 0)?;
         let h = crate::handle::register(vibe_abi::obj::TIMER, Backing::Fd { fd, aux: 0 })?;
         Ok(Timer(h))
+    }
+
+    /// Arms a periodic timer firing every `period` (used by the ported net::Watch).
+    pub fn set_interval(&self, period: Duration) -> Result<()> {
+        let fd = match crate::handle::backing_of(self.0.raw())? {
+            (_, Backing::Fd { fd, .. }) => fd,
+            _ => return Err(crate::Error::WRONG_TYPE),
+        };
+        // itimerspec: interval {sec, nsec}, value {sec, nsec} — a periodic arm.
+        let ns = period.as_nanos() as u64;
+        let mut its = [0u64; 4];
+        its[0] = ns / 1_000_000_000;
+        its[1] = ns % 1_000_000_000;
+        its[2] = ns / 1_000_000_000;
+        its[3] = ns % 1_000_000_000;
+        sys::sys(286, fd, TFD_TIMER_ABSTIME, its.as_ptr() as u64, 0, 0, 0)?;
+        let mut sink = [0u8; 8];
+        let _ = sys::fd_read(fd, &mut sink);
+        Ok(())
+    }
+
+    /// The underlying handle (for wait_many / app watches).
+    pub fn into_handle(self) -> Handle {
+        self.0
     }
 
     /// Arms the timer (clears `SIGNALED`); `None` disarms. Deadlines are monotonic,

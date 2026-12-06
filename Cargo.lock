@@ -77,6 +77,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-crypto",
+ "vibe-gfx",
+ "vibe-proto",
+ "vibe-rt",
+ "vibe-ssh",
+ "vibe-ui",
+]
+
+[[package]]
 name = "sh"
 version = "0.1.0"
 dependencies = [
@@ -135,6 +148,14 @@ dependencies = [
  "vibe-crypto",
  "vibe-http",
  "vibe-tls",
+]
+
+[[package]]
+name = "vibe-ssh"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+ "vibe-ssh",
 ]
 
 [[package]]

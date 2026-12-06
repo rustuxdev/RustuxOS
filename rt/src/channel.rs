@@ -41,9 +41,9 @@ const WIRE_MAX: usize = HDR_LEN + DESC_LEN * limits::MSG_HANDLES_MAX + limits::M
 pub struct Channel(Handle);
 
 #[repr(C)]
-struct IOVec {
-    base: u64,
-    len: u64,
+pub(crate) struct IOVec {
+    pub(crate) base: u64,
+    pub(crate) len: u64,
 }
 
 #[repr(C)]

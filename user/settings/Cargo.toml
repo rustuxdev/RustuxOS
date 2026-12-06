@@ -1,0 +1,18 @@
+[package]
+name = "settings"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "settings"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-gfx = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-app = { path = "../../app" }
+vibe-proto = { workspace = true }
+vibe-ssh = { workspace = true }
+vibe-crypto = { workspace = true }
