@@ -179,5 +179,10 @@ fn main() -> i32 {
         }
     }
     println!("tshtest: done fails={}", fails);
+    // The ported vibeOS suite: runs whatever is portable in this environment (no display,
+    // no /data, no network beyond loopback — those tests skip or fail individually).
+    println!("tshtest: running /bin/tests");
+    let code = run("/bin/tests", &input, &output);
+    println!("tshtest: /bin/tests -> {}", code);
     if fails > 0 { 1 } else { 0 }
 }

@@ -38,6 +38,33 @@ pub(crate) struct Slot {
     pub obj_type: u32,
     pub backing: Backing,
     generation: u32,
+    /// Rights metadata, tracked exactly like the vibeOS model — duplicates carry a subset,
+    /// gaining is INVALID, duplicating without DUPLICATE is ACCESS. Enforcement is
+    /// metadata-only (documented port weakening: Linux has no capability objects), but the
+    /// introspection semantics the ABI exposes are exact.
+    pub rights: u32,
+    /// Kernel-object identity shared by duplicates of the same object.
+    pub koid: u64,
+}
+
+/// Every defined right bit (rights::SECRETS is bit 10).
+pub(crate) const ALL_RIGHTS: u32 = (1 << 11) - 1;
+
+/// The rights a fresh object of `obj_type` carries. Resource-only rights (MANAGE,
+/// OPEN_PROCESS, NET_ADMIN, SECRETS — bits 7..=10) belong to resource handles alone:
+/// a VMO duplicate asking for MANAGE must be INVALID, not silently grantable.
+pub(crate) fn full_rights_for(obj_type: u32) -> u32 {
+    if obj_type == obj::RESOURCE {
+        ALL_RIGHTS
+    } else {
+        ALL_RIGHTS & !(rights::MANAGE | rights::OPEN_PROCESS | rights::NET_ADMIN | rights::SECRETS)
+    }
+}
+
+static NEXT_KOID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn fresh_koid() -> u64 {
+    NEXT_KOID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 struct Table {
@@ -48,10 +75,15 @@ struct Table {
 // The table lives in `.data` (not `.bss`) because `Slot` is not zeroable-on-boot in const
 // context without a loop; `MAX_HANDLES` small slots are cheap either way.
 static mut TABLE_SLOTS: [Slot; MAX_HANDLES] = {
+    // Generations start at 1: a zero generation would make the very first handle in slot N
+    // encode to the small integer N+1, so raw values like `1` would alias live handles —
+    // the ABI requires such values to be invalid (BAD_HANDLE).
     const S: Slot = Slot {
         obj_type: 0,
         backing: Backing::Free,
-        generation: 0,
+        generation: 1,
+        rights: 0,
+        koid: 0,
     };
     [S; MAX_HANDLES]
 };
@@ -101,36 +133,46 @@ impl Handle {
         h
     }
 
-    /// A new handle to the same object. `rights` is accepted for source compatibility —
-    /// Linux cannot reduce fd rights, so duplicates always carry full access (a documented
-    /// weakening of the vibeOS model; see `docs/port.md`).
-    pub fn duplicate(&self, _rights: u32) -> Result<Handle> {
+    /// A new handle to the same object with `rights` (`rights::SAME` keeps them). The
+    /// metadata semantics match vibeOS exactly: gaining rights is INVALID, duplicating
+    /// without the DUPLICATE right is ACCESS. The backing kernel object is unaffected —
+    /// enforcement is metadata-only (documented port weakening).
+    pub fn duplicate(&self, want: u32) -> Result<Handle> {
         TABLE_LOCK.lock();
-        let r = lookup(self.0).map(|e| (e.obj_type, e.backing));
+        let r = lookup(self.0).map(|e| (e.obj_type, e.backing, e.rights, e.koid));
         // SAFETY: lock released after copying the small backing descriptor.
         unsafe { TABLE_LOCK.unlock() };
-        let (obj_type, backing) = r?;
+        let (obj_type, backing, have, koid) = r?;
+        if have & rights::DUPLICATE == 0 {
+            return Err(Error::ACCESS);
+        }
+        let grant = if want == rights::SAME { have } else { want };
+        if grant & !have != 0 {
+            return Err(Error::INVALID);
+        }
         match backing {
             Backing::Fd { fd, aux } => {
                 // dup() shares the open file description, closest to a vibeOS duplicate.
                 let nfd = sys::sys(sys::nr::FCNTL, fd, sys::fcntl::F_DUPFD_CLOEXEC, 3, 0, 0, 0)?;
-                register(obj_type, Backing::Fd { fd: nfd, aux })
+                register_meta(obj_type, Backing::Fd { fd: nfd, aux }, grant, koid)
             }
             Backing::VmoRemote { pid, addr, len } => {
-                register(obj_type, Backing::VmoRemote { pid, addr, len })
+                register_meta(obj_type, Backing::VmoRemote { pid, addr, len }, grant, koid)
             }
             Backing::VmoLocal { ptr, len } => {
                 // A duplicate of a local VMO is a non-owning descriptor of the same memory
                 // (the original handle owns the mapping; dropping it unmaps). This matches
                 // how the compositor will see it after a channel transfer, and carries the
                 // shared-memory lifetime caveat documented in vmo.rs.
-                register(
+                register_meta(
                     obj_type,
                     Backing::VmoRemote {
                         pid: crate::start::pid(),
                         addr: ptr as u64,
                         len: len as u64,
                     },
+                    grant,
+                    koid,
                 )
             }
             Backing::Free => Err(Error::BAD_HANDLE),
@@ -188,6 +230,12 @@ fn lookup(raw: u32) -> Result<&'static Slot> {
 /// Registers an object in the table, returning its handle. Lock-free callers must hold no
 /// lock; the table lock is taken inside.
 pub(crate) fn register(obj_type: u32, backing: Backing) -> Result<Handle> {
+    register_meta(obj_type, backing, full_rights_for(obj_type), fresh_koid())
+}
+
+/// [`register`] with explicit rights/koid metadata (duplicates share the object's koid and
+/// carry a rights subset).
+pub(crate) fn register_meta(obj_type: u32, backing: Backing, rights: u32, koid: u64) -> Result<Handle> {
     TABLE_LOCK.lock();
     let s = slots();
     let mut out = Err(Error::LIMIT);
@@ -195,6 +243,8 @@ pub(crate) fn register(obj_type: u32, backing: Backing) -> Result<Handle> {
         if matches!(s[i].backing, Backing::Free) {
             s[i].obj_type = obj_type;
             s[i].backing = backing;
+            s[i].rights = rights;
+            s[i].koid = koid;
             out = Ok(Handle(encode(i, s[i].generation)));
             break;
         }
@@ -238,12 +288,74 @@ pub(crate) fn backing_of(raw: u32) -> Result<(u32, Backing)> {
     r
 }
 
+/// Validates that a raw handle exists and carries every right in `need` — the enforcement
+/// point the raw-syscall shims share (metadata-level, see Slot::rights).
+pub(crate) fn require_rights(raw: u32, need: u32) -> Result<()> {
+    TABLE_LOCK.lock();
+    let r = lookup(raw).map(|s| s.rights);
+    // SAFETY: copied under the lock.
+    unsafe { TABLE_LOCK.unlock() };
+    let have = r?;
+    if have & need != need {
+        return Err(Error::ACCESS);
+    }
+    Ok(())
+}
+
 /// The fd behind a handle, if fd-backed.
 pub fn fd_of(raw: u32) -> Result<u64> {
     match backing_of(raw)? {
         (_, Backing::Fd { fd, .. }) => Ok(fd),
         _ => Err(Error::WRONG_TYPE),
     }
+}
+
+/// Process-global cancellation eventfd: closing any handle signals it, waking every
+/// blocked `wait_many` so it can re-validate its handles — the port's emulation of the
+/// vibeOS kernel's CANCELED-on-close (a Linux ppoll never notices its fds being closed).
+static CANCEL_FD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn cancel_fd() -> u64 {
+    let cur = CANCEL_FD.load(core::sync::atomic::Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    // eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) — syscall 290; race losers close their fd.
+    match sys::sys(290, 0, 0o4000 | 0o2000000, 0, 0, 0, 0) {
+        Ok(fd) => {
+            match CANCEL_FD.compare_exchange(0, fd, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire) {
+                Ok(_) => fd,
+                Err(winner) => {
+                    let _ = sys::fd_close(fd);
+                    winner
+                }
+            }
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Wakes every wait_many in this process (handle close, see above).
+fn signal_cancel() {
+    let fd = CANCEL_FD.load(core::sync::atomic::Ordering::Acquire);
+    if fd != 0 {
+        let _ = sys::fd_write(fd, &1u64.to_ne_bytes());
+    }
+}
+
+/// True if every handle in `items` is still live (a closed one means CANCELED).
+fn all_handles_live(items: &[WaitItem]) -> bool {
+    TABLE_LOCK.lock();
+    let mut live = true;
+    for it in items {
+        if lookup(it.handle).is_err() {
+            live = false;
+            break;
+        }
+    }
+    // SAFETY: result computed under the lock.
+    unsafe { TABLE_LOCK.unlock() };
+    live
 }
 
 /// Releases the slot without closing anything (used when an object is consumed into a
@@ -264,6 +376,9 @@ pub(crate) fn release(raw: u32) -> Result<(u32, Backing)> {
     };
     // SAFETY: slot state consistent again.
     unsafe { TABLE_LOCK.unlock() };
+    if out.is_ok() {
+        signal_cancel();
+    }
     out
 }
 
@@ -293,6 +408,23 @@ impl Drop for Handle {
 /// The raw-syscall shape of [`object_info`]: writes the info struct for `topic` into
 /// `buf`, returns the bytes written. Only the topics the port models are answered.
 pub fn object_info_into(h: u32, topic: u32, buf: &mut [u8]) -> Result<usize> {
+    // Topic validation precedes everything: an unknown topic is INVALID whoever asks.
+    let known = matches!(topic, t if t == info::HANDLE || t == info::PROCESS || t == info::THREAD
+        || t == info::VMO || t == info::FILE);
+    if !known {
+        return Err(Error::INVALID);
+    }
+    let need = match topic {
+        t if t == info::HANDLE => core::mem::size_of::<HandleInfo>(),
+        t if t == info::VMO => core::mem::size_of::<vibe_abi::VmoInfo>(),
+        t if t == info::PROCESS => core::mem::size_of::<vibe_abi::ProcInfo>(),
+        t if t == info::THREAD => core::mem::size_of::<vibe_abi::ThreadInfo>(),
+        t if t == info::FILE => core::mem::size_of::<vibe_abi::FileInfo>(),
+        _ => 0,
+    };
+    if buf.len() < need {
+        return Err(Error::BUFFER_TOO_SMALL);
+    }
     let (obj_type, _backing) = backing_of(h)?;
     match (topic, obj_type) {
         (t, _) if t == info::HANDLE => {
@@ -347,16 +479,15 @@ pub fn object_info<T: Copy>(h: u32, topic: u32) -> Result<T> {
             if want != core::mem::size_of::<HandleInfo>() {
                 return Err(Error::INVALID);
             }
-            let koid = match backing {
-                Backing::Fd { fd, aux } => {
-                    if obj_type == obj::PROCESS { aux } else { fd }
-                }
-                _ => h as u64,
-            };
+            TABLE_LOCK.lock();
+            let meta = lookup(h).map(|s| (s.koid, s.rights));
+            // SAFETY: copied under the lock.
+            unsafe { TABLE_LOCK.unlock() };
+            let (koid, rights) = meta?;
             let hi = HandleInfo {
                 koid,
                 obj_type,
-                rights: rights::DUPLICATE | rights::TRANSFER | rights::WAIT | rights::READ | rights::WRITE,
+                rights,
             };
             // SAFETY: size checked above; HandleInfo is plain data.
             unsafe { core::ptr::write(v.as_mut_ptr() as *mut HandleInfo, hi) };
@@ -365,14 +496,35 @@ pub fn object_info<T: Copy>(h: u32, topic: u32) -> Result<T> {
             if want != core::mem::size_of::<vibe_abi::VmoInfo>() {
                 return Err(Error::INVALID);
             }
-            let size = match backing {
-                Backing::VmoLocal { len, .. } => len as u64,
-                Backing::VmoRemote { len, .. } => len as u64,
+            let (size, committed) = match backing {
+                Backing::VmoLocal { ptr, len } => {
+                    // Committed = resident pages, counted with mincore exactly like the
+                    // kernel's frame accounting would report them.
+                    let pages = len / 4096;
+                    let mut committed = 0u64;
+                    if pages > 0 && pages < (1 << 20) {
+                        let mut vec = alloc::vec![0u8; pages];
+                        let r = crate::sys::raw_syscall(
+                            27,
+                            ptr as u64,
+                            len as u64,
+                            vec.as_mut_ptr() as u64,
+                            0,
+                            0,
+                            0,
+                        );
+                        if r == 0 {
+                            committed = vec.iter().filter(|b| *b & 1 != 0).count() as u64 * 4096;
+                        }
+                    }
+                    (len as u64, committed)
+                }
+                Backing::VmoRemote { len, .. } => (len as u64, len as u64),
                 _ => return Err(Error::WRONG_TYPE),
             };
             let vi = vibe_abi::VmoInfo {
                 size,
-                committed: size,
+                committed,
                 kind: 1,
                 _reserved: 0,
             };
@@ -466,6 +618,26 @@ fn observed_of(obj_type: u32, revents: u16) -> u32 {
 /// Blocks until at least one item is satisfied; returns how many are. `observed` is filled in
 /// for every item (also on `TIMED_OUT`).
 pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<usize> {
+    if items.len() > 64 {
+        return Err(Error::INVALID);
+    }
+    // Up-front validation, exactly the kernel's order: every handle must exist (BAD_HANDLE),
+    // be a waitable object type (WRONG_TYPE — memory objects are not waitable) and carry
+    // the WAIT right (ACCESS).
+    for it in items.iter() {
+        TABLE_LOCK.lock();
+        let meta = lookup(it.handle).map(|s| (s.obj_type, s.rights, s.backing));
+        // SAFETY: copied under the lock.
+        unsafe { TABLE_LOCK.unlock() };
+        let (ot, rts, backing) = meta?;
+        if matches!(backing, Backing::VmoLocal { .. } | Backing::VmoRemote { .. }) {
+            return Err(Error::WRONG_TYPE);
+        }
+        let _ = ot;
+        if rts & rights::WAIT == 0 {
+            return Err(Error::ACCESS);
+        }
+    }
     if items.is_empty() {
         // Pure sleep — no fds to wait on.
         match deadline {
@@ -476,7 +648,9 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
             }
         }
     }
-    let mut fds: [MaybeUninit<PollFd>; 64] = [const { MaybeUninit::uninit() }; 64];
+    // One extra slot: the cancellation eventfd, always polled as index nfds (not mapped
+    // to any item).
+    let mut fds: [MaybeUninit<PollFd>; 65] = [const { MaybeUninit::uninit() }; 65];
     let mut map: [usize; 64] = [0; 64]; // pollfd index -> item index
     let mut obj_types: [u32; 64] = [0; 64];
     let mut nfds = 0usize;
@@ -509,6 +683,16 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
     if nfds == 0 {
         return Err(err.unwrap_or(Error::BAD_HANDLE));
     }
+    let cfd = cancel_fd();
+    fds[nfds].write(PollFd {
+        fd: cfd as i32,
+        events: POLLIN,
+        revents: 0,
+    });
+    let total = nfds + 1;
+    // The wait loops: a cancel-fd wakeup with all handles still live is spurious (an
+    // unrelated close), and the wait re-enters with the remaining time recomputed.
+    loop {
     let timeout = match deadline {
         None => -1i64,
         Some(d) => {
@@ -527,15 +711,30 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
         ts.nsec = (timeout as u64 % 1_000_000_000) as i64;
         &ts as *const sys::Timespec as u64
     };
+    // Re-arm revents for the re-entered poll.
+    for p in 0..total {
+        unsafe { (*(fds[p].as_mut_ptr())).revents = 0 };
+    }
     let r = sys::sys_no_retry(
         sys::nr::PPOLL,
         fds.as_mut_ptr() as u64,
-        nfds as u64,
+        total as u64,
         tsp,
         0,
         8,
         0,
     );
+    // Cancellation: a waited-on handle was closed underneath us. Drain the eventfd (the
+    // counter is shared process-wide; draining is best-effort) and report CANCELED.
+    // SAFETY: entries 0..total were initialised above.
+    let cancel_hit = unsafe { fds[nfds].as_ptr().read() }.revents & POLLIN != 0;
+    if cancel_hit {
+        let mut sink = [0u8; 8];
+        let _ = sys::fd_read(cfd, &mut sink);
+        if !all_handles_live(items) {
+            return Err(Error::CANCELED);
+        }
+    }
     // Copy revents out — fds array is MaybeUninit but the first nfds entries are ours.
     let mut satisfied = 0usize;
     let timed_out = match r {
@@ -572,10 +771,17 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
         return Err(Error::TIMED_OUT);
     }
     if satisfied == 0 {
-        // EINTR or spurious: report as timeout-free zero, callers loop on wait().
-        return Ok(0);
+        // Spurious wakeup (EINTR or an unrelated close): re-enter the poll unless the
+        // deadline has passed.
+        if let Some(d) = deadline {
+            if Instant::now().as_nanos() >= d.as_nanos() {
+                return Err(Error::TIMED_OUT);
+            }
+        }
+        continue;
     }
-    Ok(satisfied)
+    return Ok(satisfied);
+    }
 }
 
 /// Implemented by typed handle wrappers.

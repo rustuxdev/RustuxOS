@@ -473,6 +473,15 @@ pub const FUTEX_PRIVATE_FLAG: u64 = 128;
 /// timeouts are relative, so the conversion happens here and is re-computed by callers that
 /// loop on spurious wakeups.
 pub fn futex_wait(addr: *const u32, val: u32, deadline: u64) -> Result<()> {
+    // vibeOS ABI validation: the word must be aligned and present. (The mincore probe is
+    // one extra syscall per wait — acceptable for the port's lock contention rates; the
+    // common uncontended path never reaches here.)
+    if addr as u64 % 4 != 0 {
+        return Err(Error::INVALID);
+    }
+    if !mem_valid(addr as u64, 4) {
+        return Err(Error::FAULT);
+    }
     let mut ts = Timespec { sec: 0, nsec: 0 };
     let tsp = if deadline == vibe_abi::DEADLINE_INFINITE {
         0
@@ -497,7 +506,7 @@ pub fn futex_wait(addr: *const u32, val: u32, deadline: u64) -> Result<()> {
         Ok(())
     } else {
         match -r {
-            errno::EAGAIN => Ok(()), // value already differed — fine, caller re-checks
+            errno::EAGAIN => Err(Error::SHOULD_WAIT), // the value already differed
             errno::EINTR => Ok(()),  // spurious wakeups are part of the futex contract
             e => Err(errno_to_error(e)),
         }
@@ -505,6 +514,12 @@ pub fn futex_wait(addr: *const u32, val: u32, deadline: u64) -> Result<()> {
 }
 
 pub fn futex_wake(addr: *const u32, count: u32) -> Result<u64> {
+    if addr as u64 % 4 != 0 {
+        return Err(Error::INVALID);
+    }
+    if !mem_valid(addr as u64, 4) {
+        return Err(Error::FAULT);
+    }
     let r = raw_syscall(
         nr::FUTEX,
         addr as u64,
@@ -959,7 +974,10 @@ pub fn object_wait_many(
 /// # Safety
 /// `buf` must be writable for `len` bytes.
 pub fn object_info(h: u32, topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
-    // SAFETY: the caller guarantees `buf` is writable for `len` bytes.
+    if !mem_valid(buf as u64, len as u64) {
+        return Err(Error::FAULT);
+    }
+    // SAFETY: mem_valid probed every page of the range present.
     let r = crate::handle::object_info_into(h, topic, unsafe {
         core::slice::from_raw_parts_mut(buf, len)
     })?;
@@ -1126,9 +1144,174 @@ pub fn nop() -> i64 {
     0
 }
 
-/// vibeOS `syscall`: a raw escape hatch (test suite only).
+/// Validates a user memory range the way the vibeOS kernel would before copying:
+/// every page must be present in this process. Probed with mincore (presence only —
+/// permission bits are not checked; the tests probe wild, entirely unmapped addresses).
+fn mem_valid(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else { return false };
+    if end > 1 << 48 {
+        return false;
+    }
+    let base = addr & !0xfff;
+    let span = (end - base + 0xfff) & !0xfff;
+    let pages = (span / 4096).min(1 << 20);
+    let mut vec = alloc::vec![0u8; pages as usize];
+    // mincore(2) — syscall 27
+    let r = raw_syscall(27, base, span, vec.as_mut_ptr() as u64, 0, 0, 0);
+    r == 0
+}
+
+/// Validates that `raw` is a live handle of this process (any type).
+fn checked_handle(raw: u64) -> Result<u32> {
+    if raw == 0 || raw > u32::MAX as u64 {
+        return Err(Error::BAD_HANDLE);
+    }
+    let h = raw as u32;
+    crate::handle::backing_of(h)?;
+    Ok(h)
+}
+
+/// vibeOS `syscall`: the raw-syscall dispatcher. The testsuite drives the negative paths
+/// of the ABI through it — wild pointers, bad handles, wrong object types — so the shim
+/// layer must validate exactly like the vibeOS kernel did before touching anything.
 pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
-    raw_syscall(n, a[0], a[1], a[2], a[3], a[4], a[5])
+    use vibe_abi::sys as v;
+    let r: Result<u64> = match n {
+        v::NOP => Ok(0),
+        v::DEBUG_WRITE => {
+            if a[1] > vibe_abi::limits::DEBUG_WRITE_MAX as u64 {
+                Err(Error::INVALID)
+            } else if !mem_valid(a[0], a[1]) {
+                Err(Error::FAULT)
+            } else {
+                // SAFETY: mem_valid probed every page of the range present.
+                let bytes = unsafe { core::slice::from_raw_parts(a[0] as *const u8, a[1] as usize) };
+                debug_write(bytes)
+            }
+        }
+        v::CLOCK_GET => Ok(clock_get()),
+        v::HANDLE_CLOSE => {
+            if a[0] > u32::MAX as u64 {
+                Err(Error::BAD_HANDLE)
+            } else {
+                handle_close(a[0] as u32)
+            }
+        }
+        v::HANDLE_DUPLICATE => handle_duplicate(a[0] as u32, a[1] as u32).map(|h| h as u64),
+        v::OBJECT_INFO => {
+            let h = checked_handle(a[0]);
+            match h {
+                Err(e) => Err(e),
+                Ok(h) => {
+                    if !mem_valid(a[2], a[3]) {
+                        Err(Error::FAULT)
+                    } else {
+                        object_info(h, a[1] as u32, a[2] as *mut u8, a[3] as usize)
+                    }
+                }
+            }
+        }
+        v::OBJECT_WAIT_MANY => {
+            let count = a[1] as usize;
+            let len = count.saturating_mul(core::mem::size_of::<vibe_abi::WaitItem>()) as u64;
+            if !mem_valid(a[0], len) {
+                Err(Error::FAULT)
+            } else {
+                object_wait_many(a[0] as *mut vibe_abi::WaitItem, count, a[2])
+            }
+        }
+        v::THREAD_YIELD => {
+            thread_yield();
+            Ok(0)
+        }
+        v::PROCESS_EXIT => {
+            exit(a[0] as i64);
+        }
+        v::FUTEX_WAIT => {
+            if !mem_valid(a[0], 4) {
+                Err(Error::FAULT)
+            } else {
+                futex_wait(a[0] as *const u32, a[1] as u32, a[2]).map(|_| 0)
+            }
+        }
+        v::FUTEX_WAKE => {
+            if !mem_valid(a[0], 4) {
+                Err(Error::FAULT)
+            } else {
+                futex_wake(a[0] as *const u32, a[1] as u32)
+            }
+        }
+        v::TIMER_SET => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => timer_set(h, a[1]),
+        },
+        v::CHANNEL_WRITE => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => {
+                if !mem_valid(a[1], a[2]) {
+                    Err(Error::FAULT)
+                } else {
+                    // SAFETY: mem_valid probed the range present.
+                    let data = unsafe { core::slice::from_raw_parts(a[1] as *const u8, a[2] as usize) };
+                    channel_write(h, data, &[]).map(|_| 0)
+                }
+            }
+        },
+        v::CHANNEL_READ => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => {
+                if !mem_valid(a[1], a[2]) {
+                    Err(Error::FAULT)
+                } else {
+                    // SAFETY: mem_valid probed the range present.
+                    let buf = unsafe { core::slice::from_raw_parts_mut(a[1] as *mut u8, a[2] as usize) };
+                    let mut hs = [0u32; 4];
+                    let mut actual = vibe_abi::ReadResult { bytes: 0, handles: 0 };
+                    channel_read(h, buf, &mut hs, &mut actual).map(|_| actual.bytes as u64)
+                }
+            }
+        },
+        v::FILE_READ => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => {
+                if !mem_valid(a[1], a[2]) {
+                    Err(Error::FAULT)
+                } else {
+                    // SAFETY: mem_valid probed the range present.
+                    let buf = unsafe { core::slice::from_raw_parts_mut(a[1] as *mut u8, a[2] as usize) };
+                    file_read(h, buf).map(|n| n as u64)
+                }
+            }
+        },
+        v::FILE_SEEK => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => file_seek(h, a[1] as i64, a[2] as u32),
+        },
+        v::INPUT_READ => match checked_handle(a[0]) {
+            Err(e) => Err(e),
+            Ok(h) => {
+                let count = a[2] as usize;
+                let len = count.saturating_mul(core::mem::size_of::<vibe_abi::InputEvent>()) as u64;
+                if !mem_valid(a[1], len) {
+                    Err(Error::FAULT)
+                } else {
+                    // SAFETY: mem_valid probed the range present.
+                    let out = unsafe {
+                        core::slice::from_raw_parts_mut(a[1] as *mut vibe_abi::InputEvent, count)
+                    };
+                    input_read(h, out).map(|n| n as u64)
+                }
+            }
+        },
+        _ => Err(Error::NOSYS),
+    };
+    match r {
+        Ok(x) => x as i64,
+        Err(e) => -e.0,
+    }
 }
 
 /// vibeOS `sys_info`: system-info topics. The port answers the memory and time topics
@@ -1141,6 +1324,7 @@ pub fn sys_info(topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
 
 /// vibeOS `timer_set`: arms a timer handle at an absolute monotonic deadline (ns).
 pub fn timer_set(h: u32, deadline: u64) -> Result<u64> {
+    crate::handle::require_rights(h, vibe_abi::rights::WRITE)?;
     let fd = crate::handle::fd_of(h)?;
     let mut its = [0u64; 4];
     its[2] = deadline / 1_000_000_000;
