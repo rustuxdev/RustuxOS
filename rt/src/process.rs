@@ -54,6 +54,11 @@ impl Process {
         Process(h)
     }
 
+    /// The underlying handle (the raw-syscall surface returns it as a raw value).
+    pub fn handle(&self) -> &Handle {
+        &self.0
+    }
+
     pub fn info(&self) -> Result<vibe_abi::ProcInfo> {
         object_info(self.0.raw(), info::PROCESS)
     }
@@ -316,6 +321,22 @@ impl<'a> Command<'a> {
         }
         spawn_linux(&self.path, &self.args, &raws, &self.env)
     }
+}
+
+/// The raw vibeOS `process_spawn` shape: path + blob + handles (raw values owned by the
+/// caller for the duration of the call). The blob's first element is argv[0].
+pub fn spawn_raw(path: &str, blob: &[u8], handles: &[crate::handle::Handle]) -> Result<Process> {
+    // SAFETY: the raw values are the caller's live handles, consumed by the spawn (the
+    // child gets its own staged duplicates; the parent's close when `handles` drops).
+    let hs: Vec<crate::handle::Handle> = handles
+        .iter()
+        .map(|h| unsafe { crate::handle::Handle::from_raw(h.raw()) })
+        .collect();
+    let mut args: Vec<u8> = Vec::from(blob);
+    let path_owned: alloc::string::String = alloc::string::String::from(path);
+    let r = spawn_linux(&path_owned, &args, &hs.iter().map(|h| h.raw()).collect::<Vec<u32>>(), &crate::env::Changes::default());
+    core::mem::forget(hs);
+    r
 }
 
 /// Staging minimum: every passed fd is re-duplicated in the parent to a free fd at or

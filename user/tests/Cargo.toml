@@ -1,0 +1,22 @@
+[package]
+name = "tests"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tests"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-gfx = { workspace = true }
+vibe-proto = { workspace = true }
+vibe-app = { path = "../../app" }
+vibe-term = { workspace = true }
+vibe-http = { workspace = true }
+vibe-agent = { workspace = true }
+vibe-crypto = { workspace = true, features = ["testing"] }
+vibe-ssh = { workspace = true, features = ["client", "testing"] }
+vibe-tls = { workspace = true, features = ["testing"] }
+vibe-flate = { workspace = true }

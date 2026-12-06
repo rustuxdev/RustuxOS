@@ -110,6 +110,17 @@ fn inherited() -> Option<&'static [u8]> {
     split_blob(crate::start::args_blob_all()).1
 }
 
+/// The kernel command line as NUL-separated bytes (everything after argv[0]) — the raw
+/// `SYS_INFO(info::CMDLINE)` topic's payload.
+pub(crate) fn cmdline_raw() -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec::Vec::new();
+    for a in crate::start::args().skip(1) {
+        v.extend_from_slice(a.as_bytes());
+        v.push(0);
+    }
+    v
+}
+
 fn default_dir() -> String {
     let home = if fs::metadata("/data").is_ok_and(|m| m.is_dir()) {
         "/data"

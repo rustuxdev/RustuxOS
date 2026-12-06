@@ -246,3 +246,40 @@ pub fn char_for_key(code: u16, m: &Modifiers) -> Option<char> {
         _ => None,
     }
 }
+
+
+/// The raw-syscall shape of [`InputQueue::read`] over a raw evdev fd.
+pub fn read_events_fd(fd: u64, out: &mut [InputEvent]) -> Result<usize> {
+    let n = out.len().min(READ_MAX);
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut raw = [0u8; 24 * 64];
+    let want = n.min(64) * 24;
+    let got = match sys::fd_read(fd, &mut raw[..want]) {
+        Ok(g) => g,
+        Err(Error::SHOULD_WAIT) => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut count = 0usize;
+    for i in 0..got / 24 {
+        let r = &raw[i * 24..i * 24 + 24];
+        let sec = u64::from_ne_bytes(r[0..8].try_into().unwrap());
+        let usec = u64::from_ne_bytes(r[8..16].try_into().unwrap());
+        let ev_type = u16::from_ne_bytes(r[16..18].try_into().unwrap());
+        let code = u16::from_ne_bytes(r[18..20].try_into().unwrap());
+        let value = i32::from_ne_bytes(r[20..24].try_into().unwrap());
+        out[count] = InputEvent {
+            time_ns: sec * 1_000_000_000 + usec * 1_000,
+            device: 0,
+            kind: KIND_KEYBOARD,
+            ev_type,
+            code,
+            _reserved: 0,
+            value,
+            raw: value,
+        };
+        count += 1;
+    }
+    Ok(count)
+}

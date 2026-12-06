@@ -260,6 +260,32 @@ impl Channel {
         Self::read_raw(self.0.raw(), buf, handles)
     }
 
+    /// The raw vibeOS `channel_read` shape: bounded byte/handle arrays and a ReadResult.
+    pub(crate) fn channel_read_raw(
+        h: u32,
+        bytes: &mut [u8],
+        handles: &mut [u32],
+        actual: &mut vibe_abi::ReadResult,
+    ) -> Result<()> {
+        let mut buf = alloc::vec::Vec::new();
+        let mut hs: Vec<Handle> = alloc::vec::Vec::new();
+        Self::read_raw(h, &mut buf, &mut hs)?;
+        let n = buf.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&buf[..n]);
+        let hn = hs.len().min(handles.len());
+        for (d, s) in handles[..hn].iter_mut().zip(&hs) {
+            *d = s.raw();
+        }
+        // The unread remainder is dropped (vibeOS semantics: one message per read; the
+        // caller sized its arrays). Received handles the caller could not take are closed.
+        for h in hs.into_iter().skip(hn) {
+            drop(h);
+        }
+        actual.bytes = n as u32;
+        actual.handles = hn as u32;
+        Ok(())
+    }
+
     pub(crate) fn read_raw(h: u32, buf: &mut Vec<u8>, handles: &mut Vec<Handle>) -> Result<()> {
         let fd = crate::handle::fd_of(h)?;
         if buf.capacity() < WIRE_MAX {

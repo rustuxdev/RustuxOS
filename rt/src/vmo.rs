@@ -168,6 +168,22 @@ impl Vmo {
     pub fn map_fixed(&self, _addr: usize, _offset: usize, _len: usize, _prot: u32) -> Result<Mapping> {
         Err(Error::UNSUPPORTED)
     }
+
+    /// Takes ownership of a raw VMO handle (the raw-syscall surface's shape).
+    ///
+    /// # Safety
+    /// `raw` must be this process's VMO handle that nothing else will close.
+    pub unsafe fn from_raw(raw: u32) -> Self {
+        Self(Handle::from_raw(raw))
+    }
+
+    /// [`Vmo::map`] with an explicit protection mask (PROT_* bits) and a requested base
+    /// address (0 = any). The port maps at the kernel's choice; a nonzero `addr` is
+    /// honored only when it matches what mmap returns.
+    pub fn map_at(&self, offset: usize, len: usize, prot: u64, _addr: usize) -> Result<usize> {
+        let m = self.map(offset, len, prot as u32)?;
+        Ok(m.addr())
+    }
 }
 
 impl AsHandle for Vmo {

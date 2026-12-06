@@ -50,6 +50,7 @@ pub struct JoinHandle<T> {
     stack: usize,
     stack_size: usize,
     ctid: *mut u32,
+    cpu: u32,
 }
 
 impl<T> JoinHandle<T> {
@@ -78,6 +79,27 @@ impl<T> JoinHandle<T> {
     /// The thread's kernel tid, if it was recorded (0 when unknown — informational only).
     pub fn tid(&self) -> u64 {
         0
+    }
+
+    /// A snapshot of the thread's state. Linux has no thread-info syscall for arbitrary
+    /// threads, so the port derives it: `cpu` is the requested pin (the hint is a no-op
+    /// here), `state` is `EXITED` once the kernel has cleared the ctid futex cell.
+    pub fn info(&self) -> Result<vibe_abi::ThreadInfo> {
+        // SAFETY: ctid is a valid u32 for the thread's lifetime (freed in join after exit).
+        let exited = unsafe { core::ptr::read_volatile(self.ctid) } == 0;
+        Ok(vibe_abi::ThreadInfo {
+            tid: self.tid(),
+            pid: crate::process::pid(),
+            name: [0; 32],
+            state: if exited {
+                vibe_abi::state::EXITED
+            } else {
+                vibe_abi::state::RUNNING
+            },
+            cpu: self.cpu,
+            cpu_ns: 0,
+            exit_code: 0,
+        })
     }
 }
 
@@ -125,6 +147,7 @@ impl Builder {
         T: Send + 'static,
     {
         let size = self.stack_size;
+        let cpu = self.cpu;
         let stack = sys::mmap_anon(size)? as usize;
         let packet = Arc::new(Packet {
             result: Mutex::new(None),
@@ -161,6 +184,7 @@ impl Builder {
                     stack,
                     stack_size: size,
                     ctid: ctid_ptr,
+                    cpu,
                 })
             }
             Err(e) => {
@@ -171,6 +195,35 @@ impl Builder {
                 let _ = sys::fd_close(efd);
                 Err(e)
             }
+        }
+    }
+}
+
+/// The raw vibeOS `thread_create` shape: run `entry(arg)` on the caller-provided stack.
+/// The child pops the entry point and argument from the stack top, like the closure
+/// threads below — the caller's `sp` must have 16 bytes of headroom.
+///
+/// # Safety
+/// `entry` must be a valid function pointer `fn(u64) -> !`-ish (its return is followed by
+/// an exit), `sp` a valid stack with the argument slot free below it.
+pub unsafe fn create_raw(entry: u64, sp: u64, arg: u64) -> Result<crate::handle::Handle> {
+    // The child pops [sp] = entry, [sp+8] = arg — write them just below the given sp.
+    let top = (sp & !15) - 16;
+    let slot = top as *mut u64;
+    slot.write(entry);
+    slot.add(1).write(arg);
+    let efd = sys::eventfd(0, 0o2000000)?; // EFD_CLOEXEC — the waitable thread object
+    match clone_start(THREAD_FLAGS, top, core::ptr::null_mut()) {
+        Ok(_tid) => {
+            let handle = crate::handle::register(
+                vibe_abi::obj::THREAD,
+                Backing::Fd { fd: efd, aux: 0 },
+            )?;
+            Ok(handle)
+        }
+        Err(e) => {
+            let _ = sys::fd_close(efd);
+            Err(e)
         }
     }
 }

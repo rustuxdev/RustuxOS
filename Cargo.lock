@@ -12,6 +12,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent"
+version = "0.1.0"
+dependencies = [
+ "vibe-agent",
+ "vibe-http",
+ "vibe-json",
+ "vibe-rt",
+ "web",
+]
+
+[[package]]
 name = "calc"
 version = "0.1.0"
 dependencies = [
@@ -102,6 +113,14 @@ name = "find"
 version = "0.1.0"
 dependencies = [
  "sh",
+ "vibe-rt",
+]
+
+[[package]]
+name = "gfxdemo"
+version = "0.1.0"
+dependencies = [
+ "vibe-gfx",
  "vibe-rt",
 ]
 
@@ -240,6 +259,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sshd"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+ "vibe-rt",
+ "vibe-ssh",
+]
+
+[[package]]
 name = "tail"
 version = "0.1.0"
 dependencies = [
@@ -265,6 +293,23 @@ dependencies = [
  "vibe-rt",
  "vibe-term",
  "vibe-ui",
+]
+
+[[package]]
+name = "tests"
+version = "0.1.0"
+dependencies = [
+ "vibe-agent",
+ "vibe-app",
+ "vibe-crypto",
+ "vibe-flate",
+ "vibe-gfx",
+ "vibe-http",
+ "vibe-proto",
+ "vibe-rt",
+ "vibe-ssh",
+ "vibe-term",
+ "vibe-tls",
 ]
 
 [[package]]
@@ -312,6 +357,15 @@ name = "vibe-abi"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-agent"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+ "vibe-http",
+ "vibe-json",
+]
+
+[[package]]
 name = "vibe-app"
 version = "0.1.0"
 dependencies = [
@@ -352,6 +406,10 @@ dependencies = [
 
 [[package]]
 name = "vibe-http"
+version = "0.1.0"
+
+[[package]]
+name = "vibe-json"
 version = "0.1.0"
 
 [[package]]

@@ -290,6 +290,54 @@ impl Drop for Handle {
 
 /// Fills a `T` info struct for the handle. Only `info::HANDLE` and `info::VMO` are
 /// meaningful in userland.
+/// The raw-syscall shape of [`object_info`]: writes the info struct for `topic` into
+/// `buf`, returns the bytes written. Only the topics the port models are answered.
+pub fn object_info_into(h: u32, topic: u32, buf: &mut [u8]) -> Result<usize> {
+    let (obj_type, _backing) = backing_of(h)?;
+    match (topic, obj_type) {
+        (t, _) if t == info::HANDLE => {
+            let hi = object_info::<HandleInfo>(h, topic)?;
+            let n = core::mem::size_of::<HandleInfo>().min(buf.len());
+            // SAFETY: HandleInfo is plain data; the copy is bounded by both sizes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &hi as *const HandleInfo as *const u8,
+                    buf.as_mut_ptr(),
+                    n,
+                );
+            }
+            Ok(n)
+        }
+        (t, ot) if t == info::VMO && ot == obj::VMO => {
+            let vi = object_info::<vibe_abi::VmoInfo>(h, topic)?;
+            let n = core::mem::size_of::<vibe_abi::VmoInfo>().min(buf.len());
+            // SAFETY: VmoInfo is plain data; the copy is bounded by both sizes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &vi as *const vibe_abi::VmoInfo as *const u8,
+                    buf.as_mut_ptr(),
+                    n,
+                );
+            }
+            Ok(n)
+        }
+        (t, ot) if t == info::PROCESS && ot == obj::PROCESS => {
+            let pi = object_info::<vibe_abi::ProcInfo>(h, topic)?;
+            let n = core::mem::size_of::<vibe_abi::ProcInfo>().min(buf.len());
+            // SAFETY: ProcInfo is plain data; the copy is bounded by both sizes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &pi as *const vibe_abi::ProcInfo as *const u8,
+                    buf.as_mut_ptr(),
+                    n,
+                );
+            }
+            Ok(n)
+        }
+        _ => Err(Error::WRONG_TYPE),
+    }
+}
+
 pub fn object_info<T: Copy>(h: u32, topic: u32) -> Result<T> {
     let (obj_type, backing) = backing_of(h)?;
     let mut v = MaybeUninit::<T>::uninit();

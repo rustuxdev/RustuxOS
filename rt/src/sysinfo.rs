@@ -284,3 +284,130 @@ impl AsHandle for Timer {
         &self.0
     }
 }
+
+
+/// The raw vibeOS `SYS_INFO` topics: writes the topic's record into `out`, returns the
+/// bytes written. `buf=null, len=0` is the size probe. The port answers SYSTEM,
+/// PROCESSES and CMDLINE from /proc; MEMORY reports the frame allocator's numbers
+/// through /proc/meminfo; other topics are UNSUPPORTED.
+pub fn sys_info_topic(topic: u32, out: &mut [u8]) -> Result<usize> {
+    use vibe_abi::info;
+    let probe = out.is_empty();
+    match topic {
+        info::SYSTEM => {
+            let s = system()?;
+            let n = core::mem::size_of::<SysInfo>();
+            if probe {
+                return Ok(n);
+            }
+            if out.len() < n {
+                return Err(crate::Error::OUT_OF_RANGE);
+            }
+            // SAFETY: SysInfo is plain data; out is validated above.
+            unsafe {
+                core::ptr::write_unaligned(
+                    out.as_mut_ptr() as *mut SysInfo,
+                    s,
+                );
+            }
+            Ok(n)
+        }
+        info::CMDLINE => {
+            let cmdline = crate::env::cmdline_raw();
+            let n = cmdline.len().min(out.len());
+            out[..n].copy_from_slice(&cmdline[..n]);
+            Ok(n)
+        }
+        info::PROCESSES => {
+            // Each record is a ProcInfo; the port fills pid/name/state from /proc.
+            if probe {
+                return Ok(0);
+            }
+            let rec = core::mem::size_of::<vibe_abi::ProcInfo>();
+            let mut count = 0usize;
+            for pid in 1..1024u64 {
+                if count * rec + rec > out.len() {
+                    break;
+                }
+                let mut stat = alloc::vec![0u8; 256];
+                let path = alloc::format!("/proc/{pid}/stat\0");
+                let Ok(fd) = crate::sys::openat(crate::sys::AT_FDCWD, path.as_bytes(), 0, 0) else {
+                    continue;
+                };
+                let n = crate::sys::fd_read(fd, &mut stat).unwrap_or(0);
+                let _ = crate::sys::fd_close(fd);
+                if n == 0 {
+                    continue;
+                }
+                let text = core::str::from_utf8(&stat[..n]).unwrap_or("");
+                // /proc/<pid>/stat: "name (comm) state ..." — comm is in parens.
+                let Some(open) = text.find('(') else { continue };
+                let Some(close) = text.rfind(')') else { continue };
+                let comm = &text[open + 1..close];
+                let rest = text[close + 2..].trim_start();
+                let state = rest.as_bytes().first().copied().unwrap_or(b'?');
+                // SAFETY: the record is plain data; the slice is bounds-checked.
+                let p = unsafe {
+                    &mut *(out.as_mut_ptr().add(count * rec) as *mut vibe_abi::ProcInfo)
+                };
+                *p = vibe_abi::ProcInfo {
+                    pid,
+                    parent: 0,
+                    name: [0; 32],
+                    state: if state == b'Z' { 3 } else { 0 },
+                    threads: 1,
+                    exit_code: 0,
+                    cpu_ns: 0,
+                    mem_bytes: 0,
+                    handles: 0,
+                    _reserved: 0,
+                    start_ns: 0,
+                    private_bytes: 0,
+                    shared_bytes: 0,
+                    pss_bytes: 0,
+                };
+                let c = comm.len().min(32);
+                p.name[..c].copy_from_slice(&comm.as_bytes()[..c]);
+                count += 1;
+            }
+            Ok(count * rec)
+        }
+        info::MEMORY => {
+            let n = core::mem::size_of::<vibe_abi::MemInfo>();
+            if probe {
+                return Ok(n);
+            }
+            if out.len() < n {
+                return Err(crate::Error::OUT_OF_RANGE);
+            }
+            let mut buf = [0u8; 4096];
+            let Ok(fd) = crate::sys::openat(crate::sys::AT_FDCWD, b"/proc/meminfo\0", 0, 0) else {
+                return Err(crate::Error::IO);
+            };
+            let got = crate::sys::fd_read(fd, &mut buf).unwrap_or(0);
+            let _ = crate::sys::fd_close(fd);
+            let text = core::str::from_utf8(&buf[..got]).unwrap_or("");
+            let val = |k: &str| -> u64 {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .and_then(|r| r.trim().strip_suffix(" kB"))
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+                * 1024
+            };
+            // SAFETY: MemInfo is plain data; out is validated above.
+            unsafe {
+                core::ptr::write_unaligned(
+                    out.as_mut_ptr() as *mut vibe_abi::MemInfo,
+                    vibe_abi::MemInfo {
+                        total_ram: val("MemTotal:"),
+                        free_ram: val("MemAvailable:"),
+                        ..Default::default()
+                    },
+                );
+            }
+            Ok(n)
+        }
+        _ => Err(crate::Error::UNSUPPORTED),
+    }
+}

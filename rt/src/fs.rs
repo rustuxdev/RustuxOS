@@ -218,6 +218,11 @@ pub struct FsStats {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub avail_bytes: u64,
+    /// Block counts at `block_size` (Linux statfs) — the vibeOS fields, kept for the tests.
+    pub total_blocks: u64,
+    pub free_blocks: u64,
+    pub avail_blocks: u64,
+    pub block_size: u64,
     pub read_only: bool,
     /// Filesystem id (Linux `f_fsid`): equal ids are on the same filesystem.
     pub fs_id: u64,
@@ -720,6 +725,10 @@ pub fn statfs(path: &str) -> Result<FsStats> {
         total_bytes: st.blocks * bs,
         free_bytes: st.bfree * bs,
         avail_bytes: st.bavail * bs,
+        total_blocks: st.blocks,
+        free_blocks: st.bfree,
+        avail_blocks: st.bavail,
+        block_size: bs,
         read_only: st.flags & 1 != 0, // ST_RDONLY
         fs_id: (st.fsid[0] as u32 as u64) | ((st.fsid[1] as u32 as u64) << 32),
         name: String::from("linux"),
@@ -953,6 +962,28 @@ impl BufReader {
             }
         }
     }
+
+    /// The lines of the file as an iterator of `String`s.
+    pub fn lines(self) -> Lines {
+        Lines { reader: self }
+    }
+}
+
+/// An iterator over the lines of a `BufReader` (without the newlines).
+pub struct Lines {
+    reader: BufReader,
+}
+
+impl Iterator for Lines {
+    type Item = Result<String>;
+    fn next(&mut self) -> Option<Result<String>> {
+        let mut s = String::new();
+        match self.reader.read_line(&mut s) {
+            Ok(0) if s.is_empty() => None,
+            Ok(_) => Some(Ok(s)),
+            Err(e) => Some(Err(e)),
+        }
+    }
 }
 
 // ---- path helpers ----
@@ -1011,5 +1042,64 @@ pub mod path {
             s.push('/');
         }
         s
+    }
+}
+
+
+// ---- BufWriter (ported from upstream fs.rs; BufReader already exists above) ----
+
+/// Buffered writing: small writes are collected and written in large chunks. Flushed on
+/// drop (errors then are lost: call [`BufWriter::flush`] to see them).
+pub struct BufWriter {
+    file: Option<File>,
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl BufWriter {
+    pub fn new(file: File) -> Self {
+        Self::with_capacity(64 * 1024, file)
+    }
+    pub fn with_capacity(cap: usize, file: File) -> Self {
+        Self {
+            file: Some(file),
+            buf: Vec::with_capacity(cap),
+            cap: cap.max(16),
+        }
+    }
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        if self.buf.len() + data.len() > self.cap {
+            self.flush()?;
+        }
+        if data.len() >= self.cap {
+            return self.file.as_ref().ok_or(Error::BAD_STATE)?.write_all(data);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            let r = self.file.as_ref().ok_or(Error::BAD_STATE)?.write_all(&self.buf);
+            self.buf.clear();
+            r?;
+        }
+        Ok(())
+    }
+    /// Flushes and returns the file.
+    pub fn into_inner(mut self) -> Result<File> {
+        self.flush()?;
+        self.file.take().ok_or(Error::BAD_STATE)
+    }
+}
+
+impl fmt::Write for BufWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write(s.as_bytes()).map_err(|_| fmt::Error)
+    }
+}
+
+impl Drop for BufWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }

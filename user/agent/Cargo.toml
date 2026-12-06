@@ -1,0 +1,16 @@
+[package]
+name = "agent"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agent"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-http = { workspace = true }
+vibe-json = { workspace = true }
+vibe-agent = { workspace = true }
+web = { path = "../web" }

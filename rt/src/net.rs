@@ -1527,3 +1527,99 @@ impl vibe_http::http::Connector for HttpConnector {
         Err(HttpNetError::Connect(last))
     }
 }
+
+
+// ---- raw-handle surface (the vibeOS syscall shims in sys.rs) ----
+
+/// A new socket handle of `kind` (`net::KIND_*`).
+pub fn new_socket_public(kind: u32) -> Result<Handle> {
+    new_socket(kind)
+}
+
+/// Binds a raw socket handle.
+pub fn bind_public(h: u32, addr: &SockAddr) -> Result<()> {
+    let fd = crate::handle::fd_of(h)?;
+    let sin = SockAddrIn::from_abi(addr);
+    sys::sys(SYS_BIND, fd, &sin.0 as *const u8 as u64, 16, 0, 0, 0).map(|_| ())
+}
+
+/// Connects a raw socket handle (`deadline` ns since boot; 0 = a non-blocking attempt).
+pub fn connect_public(h: u32, addr: &SockAddr, deadline: u64) -> Result<()> {
+    let fd = crate::handle::fd_of(h)?;
+    let sin = SockAddrIn::from_abi(addr);
+    match sys::sys(SYS_CONNECT, fd, &sin.0 as *const u8 as u64, 16, 0, 0, 0) {
+        Ok(_) => Ok(()),
+        Err(Error::SHOULD_WAIT) => {
+            if deadline == 0 {
+                return Err(Error::SHOULD_WAIT);
+            }
+            wait_ready(fd, true, deadline)?;
+            sock_error(fd)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Listens on a raw socket handle.
+pub fn listen_public(h: u32, backlog: u32) -> Result<()> {
+    let fd = crate::handle::fd_of(h)?;
+    sys::sys(SYS_LISTEN, fd, backlog as u64, 0, 0, 0, 0).map(|_| ())
+}
+
+/// Accepts on a raw socket handle (`deadline` ns; 0 = non-blocking).
+pub fn accept_public(h: u32, peer: &mut SockAddr, deadline: u64) -> Result<u32> {
+    let fd = crate::handle::fd_of(h)?;
+    if deadline != 0 && deadline != vibe_abi::DEADLINE_INFINITE {
+        wait_ready(fd, false, deadline)?;
+    } else if deadline == vibe_abi::DEADLINE_INFINITE {
+        wait_ready(fd, false, deadline)?;
+    }
+    let mut sin = SockAddrIn([0; 16]);
+    let mut slen = 16u32;
+    let nfd = sys::sys(
+        SYS_ACCEPT4,
+        fd,
+        &mut sin.0 as *mut u8 as u64,
+        &mut slen as *mut u32 as u64,
+        SOCK_NONBLOCK | SOCK_CLOEXEC,
+        0,
+        0,
+    )?;
+    *peer = sin.as_abi();
+    let h = crate::handle::register(
+        vibe_abi::obj::SOCKET,
+        crate::handle::Backing::Fd {
+            fd: nfd,
+            aux: nabi::KIND_STREAM as u64,
+        },
+    )?;
+    Ok(h.raw())
+}
+
+/// Receives one datagram on a raw socket handle (`deadline` ns; 0 = non-blocking).
+pub fn recvfrom_public(h: u32, buf: &mut [u8], deadline: u64) -> Result<(usize, SocketAddr)> {
+    let fd = crate::handle::fd_of(h)?;
+    if deadline != 0 && deadline != vibe_abi::DEADLINE_INFINITE {
+        wait_ready(fd, false, deadline)?;
+    }
+    let mut sin = SockAddrIn([0; 16]);
+    let mut slen = 16u32;
+    let n = sys::sys(
+        SYS_RECVFROM,
+        fd,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        &mut sin.0 as *mut u8 as u64,
+        &mut slen as *mut u32 as u64,
+    )?;
+    Ok((
+        n as usize,
+        SocketAddr::from_abi(&sin.as_abi()).unwrap_or(SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 0)),
+    ))
+}
+
+/// A `sockaddr_in` (16 bytes) from the vibe `SockAddr`.
+pub fn sockaddr_in_from_abi(a: &SockAddr) -> [u8; 16] {
+    SockAddrIn::from_abi(a).0
+}

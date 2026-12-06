@@ -55,6 +55,8 @@ fn userland_bins() -> Vec<&'static str> {
         "gzip", "gunzip", "zcat", "tar", "unzip",
         // Network tools.
         "curl", "wget", "nc", "ifconfig", "host", "ping", "web",
+        // The rest of the upstream userland.
+        "agent", "sshd", "tests", "gfxdemo",
         // Spikes.
         "hello", "hprobe",
     ]  // compositor is packed as /bin/compositor; init (or tshtest) as /init

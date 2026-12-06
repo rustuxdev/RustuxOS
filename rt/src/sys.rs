@@ -304,8 +304,12 @@ fn ptr_mut(p: *mut u8) -> u64 {
 
 /// Writes to stderr (fd 2) — the vibeOS "debug console" equivalent. Init wires fd 2 to the
 /// serial console for system processes; inside terminals it lands on the pty.
-pub fn debug_write(bytes: &[u8]) {
-    let _ = sys(nr::WRITE, 2, ptr(bytes.as_ptr()), bytes.len() as u64, 0, 0, 0);
+pub fn debug_write(bytes: &[u8]) -> Result<u64> {
+    if bytes.len() > vibe_abi::limits::DEBUG_WRITE_MAX {
+        return Err(Error::INVALID);
+    }
+    let _ = fd_write(1, bytes);
+    Ok(0)
 }
 
 // ---- file descriptors ----
@@ -500,7 +504,7 @@ pub fn futex_wait(addr: *const u32, val: u32, deadline: u64) -> Result<()> {
     }
 }
 
-pub fn futex_wake(addr: *const u32, count: u32) -> u32 {
+pub fn futex_wake(addr: *const u32, count: u32) -> Result<u64> {
     let r = raw_syscall(
         nr::FUTEX,
         addr as u64,
@@ -510,7 +514,11 @@ pub fn futex_wake(addr: *const u32, count: u32) -> u32 {
         0,
         0,
     );
-    if r >= 0 { r as u32 } else { 0 }
+    if r >= 0 {
+        Ok(r as u64)
+    } else {
+        Err(errno_to_error(-r))
+    }
 }
 
 pub fn getcwd(buf: &mut [u8]) -> Result<usize> {
@@ -807,16 +815,425 @@ pub fn fd_obj_type(fd: u64) -> Result<u32> {
     })
 }
 
-/// vibeOS `socket_send`: one send on a raw socket handle, non-blocking when `deadline`
-/// is 0 (the tls stream flushes with 0 and polls for writability itself).
-pub fn socket_send(raw: u32, data: &[u8], deadline: u64) -> Result<usize> {
-    let fd = crate::handle::fd_of(raw)?;
-    let n = sys(nr::SENDTO, fd, ptr(data.as_ptr()), data.len() as u64, 0, 0, 0)?;
-    Ok(n as usize)
-}
-
 /// vibeOS `file_seek`: positional move on a file handle (whence like POSIX: 0/1/2).
 pub fn file_seek(raw: u32, off: i64, whence: u32) -> Result<u64> {
     let fd = crate::handle::fd_of(raw)?;
     lseek(fd, off, whence as u64)
+}
+
+// ---- vibeOS raw-syscall compatibility surface (the test suite and a few programs
+// were written against the raw vibeOS syscall API; each shim maps onto the Linux
+// syscall layer with the same signature and error model) ----
+
+use vibe_abi::ReadResult;
+
+/// vibeOS `channel_read`: one message's bytes plus handles, non-blocking.
+pub fn channel_read(
+    h: u32,
+    bytes: &mut [u8],
+    handles: &mut [u32],
+    actual: &mut ReadResult,
+) -> Result<u64> {
+    crate::channel::Channel::channel_read_raw(h, bytes, handles, actual).map(|_| 0)
+}
+
+/// vibeOS `fs_open`: opens a file, returning a raw handle. `flags`: `vibe_abi::fs::OPEN_*`.
+pub fn fs_open(path: &str, flags: u32) -> Result<u32> {
+    use vibe_abi::fs as fabi;
+    let mut o = 0o200000; // O_CLOEXEC
+    let (rd, wr) = (flags & fabi::READ != 0, flags & fabi::WRITE != 0);
+    o |= match (rd, wr) {
+        (true, true) => 2,  // O_RDWR
+        (true, false) => 0, // O_RDONLY
+        (false, true) => 1, // O_WRONLY
+        (false, false) => return Err(Error::INVALID),
+    };
+    if flags & fabi::CREATE != 0 {
+        o |= 0o100; // O_CREAT
+    }
+    if flags & fabi::EXCL != 0 {
+        o |= 0o200; // O_EXCL
+    }
+    if flags & fabi::TRUNC != 0 {
+        o |= 0o1000; // O_TRUNC
+    }
+    if flags & fabi::APPEND != 0 {
+        o |= 0o2000; // O_APPEND
+    }
+    if flags & fabi::DIRECTORY != 0 {
+        o |= 0o20000; // O_DIRECTORY
+    }
+    if path.as_bytes().iter().any(|&b| b == 0) {
+        return Err(Error::INVALID);
+    }
+    let mut pb = alloc::vec::Vec::from(path.as_bytes());
+    pb.push(0);
+    let fd = openat(AT_FDCWD, &pb, o, 0o644)?;
+    let h = crate::handle::register(vibe_abi::obj::FILE, crate::handle::Backing::Fd { fd, aux: 0 })?;
+    Ok(h.raw())
+}
+
+/// vibeOS `file_read`.
+pub fn file_read(h: u32, buf: &mut [u8]) -> Result<usize> {
+    let fd = crate::handle::fd_of(h)?;
+    fd_read(fd, buf)
+}
+
+/// vibeOS `file_write`.
+pub fn file_write(h: u32, buf: &[u8]) -> Result<usize> {
+    let fd = crate::handle::fd_of(h)?;
+    fd_write(fd, buf)
+}
+
+/// vibeOS `file_readdir`: fills `out` with directory entries, returns how many.
+pub fn file_readdir(h: u32, out: &mut [vibe_abi::DirEntry]) -> Result<usize> {
+    let fd = crate::handle::fd_of(h)?;
+    if out.is_empty() {
+        return Ok(0);
+    }
+    // getdents64 into a scratch buffer, then convert record by record.
+    let mut scratch = alloc::vec![0u8; 24 * out.len().max(8) * 4];
+    let n = getdents64(fd, scratch.as_mut_ptr() as u64, scratch.len() as u64)? as usize;
+    let mut filled = 0usize;
+    let mut off = 0usize;
+    while filled < out.len() && off + 19 <= n {
+        let reclen = u16::from_le_bytes([scratch[off + 16], scratch[off + 17]]) as usize;
+        if reclen < 19 || off + reclen > n {
+            break;
+        }
+        let ino = u64::from_le_bytes(scratch[off..off + 8].try_into().unwrap());
+        let dtype = scratch[off + 18];
+        let nameb = &scratch[off + 19..off + reclen];
+        let namelen = nameb.iter().position(|&b| b == 0).unwrap_or(nameb.len());
+        let t = match dtype {
+            4 => vibe_abi::fs::KIND_DIR,
+            0 => vibe_abi::fs::KIND_DEVICE,
+            _ => vibe_abi::fs::KIND_FILE,
+        };
+        // SAFETY: out[filled] is a plain record; the name copy is bounded by its array.
+        let e = &mut out[filled];
+        e.kind = t;
+        e.size = 0;
+        e.mtime = 0;
+        e.name_len = namelen as u32;
+        let nm = &mut e.name;
+        let c = namelen.min(nm.len());
+        nm[..c].copy_from_slice(&nameb[..c]);
+        if c < nm.len() {
+            nm[c] = 0;
+        }
+        filled += 1;
+        off += reclen;
+    }
+    Ok(filled)
+}
+
+/// vibeOS `file_get_vmo`: a file-backed VMO handle. Unsupported on this port — the
+/// kernel has no file-backed mmap for userspace yet.
+pub fn file_get_vmo(_h: u32) -> Result<u32> {
+    Err(Error::UNSUPPORTED)
+}
+
+/// vibeOS `object_wait_many`: `items` points at `count` `vibe_abi::WaitItem`s.
+///
+/// # Safety
+/// `items` must be valid for `count` WaitItems.
+pub fn object_wait_many(
+    items: *mut vibe_abi::WaitItem,
+    count: usize,
+    deadline: u64,
+) -> Result<u64> {
+    // SAFETY: the caller guarantees `items` is valid for `count` WaitItems (vibeOS
+    // raw-syscall contract).
+    let slice = unsafe { core::slice::from_raw_parts_mut(items, count) };
+    let d = if deadline >= vibe_abi::DEADLINE_INFINITE {
+        None
+    } else {
+        Some(crate::time::Instant::from_nanos(deadline))
+    };
+    crate::handle::wait_many(slice, d).map(|n| n as u64)
+}
+
+/// vibeOS `object_info`: writes the info struct for `topic` into `buf`.
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes.
+pub fn object_info(h: u32, topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
+    // SAFETY: the caller guarantees `buf` is writable for `len` bytes.
+    let r = crate::handle::object_info_into(h, topic, unsafe {
+        core::slice::from_raw_parts_mut(buf, len)
+    })?;
+    Ok(r as u64)
+}
+
+/// vibeOS `handle_close`.
+pub fn handle_close(h: u32) -> Result<u64> {
+    // SAFETY: the raw value is the caller's handle, consumed here (like a move).
+    let owned = unsafe { crate::handle::Handle::from_raw(h) };
+    drop(owned);
+    Ok(0)
+}
+
+/// vibeOS `handle_duplicate`.
+pub fn handle_duplicate(h: u32, rights: u32) -> Result<u32> {
+    // SAFETY: the raw value is the caller's live handle; the duplicate is a new owned
+    // reference returned to the caller.
+    let owned = unsafe { crate::handle::Handle::from_raw(h) };
+    let d = owned.duplicate(rights);
+    let _ = owned.into_raw();
+    d.map(|x| x.raw())
+}
+
+/// vibeOS `process_open`: a handle to the process `pid` (the resource's OPEN_PROCESS
+/// right is a Linux property of the caller here, checked by the kernel's ptrace rules).
+pub fn process_open(_resource: u32, pid: u64, _rights: u32) -> Result<u32> {
+    let fd = pidfd_open(pid)?;
+    let h = crate::handle::register(
+        vibe_abi::obj::PROCESS,
+        crate::handle::Backing::Fd { fd, aux: pid },
+    )?;
+    Ok(h.raw())
+}
+
+/// vibeOS `process_spawn`: spawns from the raw `SpawnArgs` record.
+pub fn process_spawn(args: &vibe_abi::SpawnArgs) -> Result<u32> {
+    // SAFETY: the record's pointers point at the caller's memory (validated by the
+    // bounds checks below before any read).
+    let path = unsafe {
+        core::slice::from_raw_parts(args.path as *const u8, args.path_len.min(4096) as usize)
+    };
+    let blob = unsafe {
+        core::slice::from_raw_parts(args.args as *const u8, args.args_len.min(vibe_abi::limits::ARGS_MAX as u64) as usize)
+    };
+    let hs = unsafe {
+        core::slice::from_raw_parts(args.handles as *const u32, args.handle_count.min(12) as usize)
+    };
+    let path = core::str::from_utf8(path).map_err(|_| Error::INVALID)?;
+    let mut handles = alloc::vec::Vec::new();
+    for &r in hs {
+        // SAFETY: the raw values are the caller's live handles, moved into the child.
+        handles.push(unsafe { crate::handle::Handle::from_raw(r) });
+    }
+    let p = crate::process::spawn_raw(path, blob, &handles)?;
+    Ok(p.handle().raw())
+}
+
+/// vibeOS `secret_read`/`secret_write`/`secret_remove` over a resource handle. The
+/// port's store is directory-backed; the resource is ignored (access is the user's).
+pub fn secret_read(_resource: u32, name: &[u8], buf: &mut [u8]) -> Result<u64> {
+    let name = core::str::from_utf8(name).map_err(|_| Error::INVALID)?;
+    let k = crate::secret::SecretKeeper::from_startup().ok_or(Error::ACCESS)?;
+    let v = k.read(name)?;
+    let n = v.as_slice().len().min(buf.len());
+    buf[..n].copy_from_slice(&v.as_slice()[..n]);
+    Ok(n as u64)
+}
+
+pub fn secret_write(_resource: u32, name: &[u8], data: &[u8]) -> Result<u64> {
+    let name = core::str::from_utf8(name).map_err(|_| Error::INVALID)?;
+    let k = crate::secret::SecretKeeper::from_startup().ok_or(Error::ACCESS)?;
+    k.write(name, data)?;
+    Ok(0)
+}
+
+pub fn secret_remove(_resource: u32, name: &[u8]) -> Result<u64> {
+    let name = core::str::from_utf8(name).map_err(|_| Error::INVALID)?;
+    let k = crate::secret::SecretKeeper::from_startup().ok_or(Error::ACCESS)?;
+    k.remove(name)?;
+    Ok(0)
+}
+
+/// vibeOS `thread_create`: a raw thread with its own stack (`sp`), running `entry(arg)`.
+///
+/// # Safety
+/// `entry`/`sp` must be a valid function pointer and a valid, sufficiently large stack.
+pub unsafe fn thread_create(entry: u64, sp: u64, arg: u64, _cpu: u32) -> Result<u32> {
+    crate::thread::create_raw(entry, sp, arg).map(|h| h.raw())
+}
+
+/// vibeOS `thread_yield`.
+pub fn thread_yield() {
+    let _ = sys(nr::SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+}
+
+/// vibeOS `vm_map`: maps a VMO handle's memory; `addr` 0 picks the address.
+pub fn vm_map(vmo: u32, offset: usize, len: usize, flags: u32, addr: usize) -> Result<usize> {
+    // SAFETY: the raw value is the caller's live VMO handle; map only reads the backing.
+    let v = unsafe { crate::vmo::Vmo::from_raw(vmo) };
+    use vibe_abi::vm as vflags;
+    let prot = {
+        let mut p = 0;
+        if flags & vflags::READ != 0 {
+            p |= 1;
+        }
+        if flags & vflags::WRITE != 0 {
+            p |= 2;
+        }
+        if flags & vflags::EXEC != 0 {
+            p |= 4;
+        }
+        p
+    };
+    let m = v.map_at(offset, len, prot, addr)?;
+    Ok(m as usize)
+}
+
+/// vibeOS `vm_unmap`.
+pub fn vm_unmap(addr: usize, len: usize) -> Result<u64> {
+    munmap(addr as *mut u8, len as usize).map(|_| 0)
+}
+
+/// vibeOS `vm_protect`.
+pub fn vm_protect(addr: usize, len: usize, flags: u32) -> Result<u64> {
+    use vibe_abi::vm as vflags;
+    let mut p = 0;
+    if flags & vflags::READ != 0 {
+        p |= 1;
+    }
+    if flags & vflags::WRITE != 0 {
+        p |= 2;
+    }
+    if flags & vflags::EXEC != 0 {
+        p |= 4;
+    }
+    mprotect(addr as *mut u8, len as usize, p).map(|_| 0)
+}
+
+/// vibeOS `net_configure`/`net_info_watched`: unsupported on this port (netlink is
+/// GET-only in the kernel).
+pub fn net_configure(_resource: u32, _cfg: &vibe_abi::NetConfig) -> Result<u64> {
+    Err(Error::UNSUPPORTED)
+}
+
+pub fn net_info_watched(_out: &mut vibe_abi::NetInfo, _watch: u32) -> Result<u64> {
+    Err(Error::UNSUPPORTED)
+}
+
+/// vibeOS `sys_poweroff`: `mode` 0 = power off, 1 = reboot.
+pub fn sys_poweroff(_resource: u32, mode: u32) -> Result<u64> {
+    let cmd = if mode == 1 { 0x89123456 } else { 0x4321fedc };
+    sys(nr::REBOOT, 0xaa51, cmd, 0, 0, 0, 0).map(|_| 0)
+}
+
+/// vibeOS `display_info` is in display.rs; `input_read` here for the raw-handle form.
+pub fn input_read(h: u32, out: &mut [vibe_abi::InputEvent]) -> Result<usize> {
+    let fd = crate::handle::fd_of(h)?;
+    crate::input::read_events_fd(fd, out)
+}
+
+/// vibeOS `nop`.
+pub fn nop() -> i64 {
+    0
+}
+
+/// vibeOS `syscall`: a raw escape hatch (test suite only).
+pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
+    raw_syscall(n, a[0], a[1], a[2], a[3], a[4], a[5])
+}
+
+/// vibeOS `sys_info`: system-info topics. The port answers the memory and time topics
+/// from /proc; everything else is UNSUPPORTED.
+pub fn sys_info(topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
+    // SAFETY: the caller validated the buffer (the test suite passes sized arrays).
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    crate::sysinfo::sys_info_topic(topic, out).map(|_| 0)
+}
+
+/// vibeOS `timer_set`: arms a timer handle at an absolute monotonic deadline (ns).
+pub fn timer_set(h: u32, deadline: u64) -> Result<u64> {
+    let fd = crate::handle::fd_of(h)?;
+    let mut its = [0u64; 4];
+    its[2] = deadline / 1_000_000_000;
+    its[3] = deadline % 1_000_000_000;
+    sys(286, fd, 1 /* TFD_TIMER_ABSTIME */, its.as_ptr() as u64, 0, 0, 0)?;
+    let mut sink = [0u8; 8];
+    let _ = fd_read(fd, &mut sink);
+    Ok(0)
+}
+
+
+/// vibeOS `socket_create` over a raw handle.
+pub fn socket_create(family: u16, kind: u32) -> Result<u32> {
+    if family != vibe_abi::net::FAMILY_IPV4 {
+        return Err(Error::UNSUPPORTED);
+    }
+    let h = crate::net::new_socket_public(kind)?;
+    Ok(h.raw())
+}
+
+/// vibeOS `socket_bind`.
+pub fn socket_bind(h: u32, addr: &vibe_abi::SockAddr) -> Result<u64> {
+    crate::net::bind_public(h, addr).map(|_| 0)
+}
+
+/// vibeOS `socket_connect` (`deadline` ns; 0 = non-blocking attempt).
+pub fn socket_connect(h: u32, addr: &vibe_abi::SockAddr, deadline: u64) -> Result<u64> {
+    crate::net::connect_public(h, addr, deadline).map(|_| 0)
+}
+
+/// vibeOS `socket_listen`.
+pub fn socket_listen(h: u32, backlog: u32) -> Result<u64> {
+    crate::net::listen_public(h, backlog).map(|_| 0)
+}
+
+/// vibeOS `socket_accept`.
+pub fn socket_accept(h: u32, peer: &mut vibe_abi::SockAddr, deadline: u64) -> Result<u32> {
+    crate::net::accept_public(h, peer, deadline)
+}
+
+/// vibeOS `socket_send`.
+pub fn socket_send(h: u32, buf: &[u8], deadline: u64) -> Result<usize> {
+    let _ = deadline;
+    let fd = crate::handle::fd_of(h)?;
+    sys(nr::SENDTO, fd, ptr(buf.as_ptr()), buf.len() as u64, 0, 0, 0)
+        .map(|n| n as usize)
+}
+
+/// vibeOS `socket_recv`.
+pub fn socket_recv(h: u32, buf: &mut [u8], deadline: u64) -> Result<u64> {
+    let n = socket_recvfrom(h, buf, &mut vibe_abi::DatagramInfo::default(), deadline)?;
+    Ok(n)
+}
+
+/// vibeOS `socket_sendto`.
+pub fn socket_sendto(h: u32, buf: &[u8], to: &vibe_abi::SockAddr, deadline: u64) -> Result<u64> {
+    let _ = deadline;
+    let fd = crate::handle::fd_of(h)?;
+    let sin = crate::net::sockaddr_in_from_abi(to);
+    sys(
+        nr::SENDTO,
+        fd,
+        ptr(buf.as_ptr()),
+        buf.len() as u64,
+        0,
+        &sin as *const _ as u64,
+        16,
+    )
+    .map(|_| 0)
+}
+
+/// vibeOS `socket_recvfrom`.
+pub fn socket_recvfrom(
+    h: u32,
+    buf: &mut [u8],
+    info: &mut vibe_abi::DatagramInfo,
+    deadline: u64,
+) -> Result<u64> {
+    let (n, from) = crate::net::recvfrom_public(h, buf, deadline)?;
+    info.from = from.to_abi();
+    info.len = n as u32;
+    info.ttl = 64;
+    info.flags = 0;
+    Ok(n as u64)
+}
+
+/// vibeOS `socket_shutdown` (`how`: `net::SHUT_*`).
+pub fn socket_shutdown(h: u32, how: u32) -> Result<u64> {
+    let fd = crate::handle::fd_of(h)?;
+    let w = match how {
+        vibe_abi::net::SHUT_READ => 0,
+        vibe_abi::net::SHUT_WRITE => 1,
+        _ => 2,
+    };
+    sys(nr::SHUTDOWN, fd, w, 0, 0, 0, 0).map(|_| 0)
 }

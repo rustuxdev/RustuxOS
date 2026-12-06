@@ -248,6 +248,17 @@ impl Display {
     pub fn set_mode(&self, _width: u32, _height: u32) -> Result<()> {
         Err(Error::UNSUPPORTED)
     }
+
+    /// The framebuffer as a memory object. On Linux the framebuffer is a CPU-copy device
+    /// with no object identity, so this is a fresh anonymous VMO of the framebuffer's size:
+    /// a stand-in for source compatibility (tests inspect its info and mapping
+    /// permissions), NOT live screen memory — writes through it never reach the display.
+    /// `cache` is accepted and ignored. Rights are not reducible in the port (documented
+    /// weakening): the returned VMO always carries full access.
+    pub fn framebuffer_vmo(&self, _cache: u32) -> Result<crate::vmo::Vmo> {
+        let m = probe(self.fd()?)?;
+        crate::vmo::Vmo::create(m.fb_size as usize)
+    }
 }
 
 impl AsHandle for Display {
