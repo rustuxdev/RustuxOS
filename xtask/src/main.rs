@@ -44,7 +44,7 @@ fn die(msg: &str) -> ! {
 
 /// Programs installed into the image as /bin/<name> (and /init).
 fn userland_bins() -> Vec<&'static str> {
-    vec!["hello"]
+    vec!["hello"]  // compositor is packed as /init, not /bin
 }
 
 fn build() {
@@ -54,6 +54,8 @@ fn build() {
         args.push("-p");
         args.push(b);
     }
+    args.push("-p");
+    args.push("compositor");
     let st = run_cmd(Command::new("cargo").args(&args).current_dir(root()));
     if !st.success() {
         die("userland build failed");
@@ -125,11 +127,18 @@ fn image() {
 
     // ---- initrd: /init + /bin/* ----
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let hello = fs::read(target_dir().join("hello")).expect("hello binary");
-    entries.push(("init".to_string(), hello.clone()));
+    // pid 1: the compositor for now (there is no init port yet); hello stays a /bin test.
+    let init_prog = fs::read(target_dir().join("compositor")).expect("compositor binary");
+    entries.push(("init".to_string(), init_prog));
     for b in userland_bins() {
         let data = fs::read(target_dir().join(b)).expect("userland binary");
         entries.push((format!("bin/{b}"), data));
+    }
+    // The compositor's fonts, same paths as vibeOS (/fonts/*.ttf).
+    for f in ["Lato-Regular.ttf", "Lato-Light.ttf", "SourceCodePro-Regular.ttf"] {
+        let data = fs::read(PathBuf::from("vibeOS/assets/fonts").join(f))
+            .unwrap_or_else(|e| die(&format!("font {f}: {e}")));
+        entries.push((format!("fonts/{f}"), data));
     }
     // The kernel's nvdriver firmware selftests need these blobs in the
     // initrd regardless of what userland we boot.
@@ -274,7 +283,7 @@ fn run() {
 
 fn test_boot() {
     image();
-    eprintln!("test: booting, expecting the hello marker within 30s...");
+    eprintln!("test: booting, expecting the compositor startup line within 30s...");
     let mut c = Command::new("timeout");
     c.arg("30").arg("qemu-system-x86_64");
     qemu_base(&mut c);
@@ -282,7 +291,7 @@ fn test_boot() {
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let out = c.output().expect("qemu spawn");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if text.contains("hello from RustuxOS userland!") {
+    if text.contains("compositor:") && text.contains("apps,") {
         eprintln!("boot test: PASS");
     } else {
         eprintln!("boot test: FAIL — marker missing. output tail:\n{}", &text[text.len().saturating_sub(4000)..]);

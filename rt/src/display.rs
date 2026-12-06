@@ -89,7 +89,7 @@ impl Display {
     pub fn open_fb0() -> Result<Display> {
         let fd = sys::openat(
             sys::AT_FDCWD,
-            b"/dev/fb0",
+            b"/dev/fb0\0",
             sys::open_flags::O_RDWR | sys::open_flags::O_CLOEXEC,
             0,
         )?;
@@ -177,10 +177,14 @@ impl Display {
                         len,
                     )
                 };
-                // fbdev writes of a few KiB are not partial in practice, but loop anyway.
+                // The kernel's fbdev write path is positional (lseek+write at the OFD
+                // position; pwrite answers ESPIPE for char devices, like Linux). The
+                // compositor owns this fd exclusively and is single-threaded, so the
+                // seek/write pair is race-free here.
+                sys::lseek(fd, off as i64, 0)?;
                 let mut done = 0usize;
                 while done < len {
-                    match sys::fd_pwrite(fd, &src[done..], off + done as u64) {
+                    match sys::fd_write(fd, &src[done..]) {
                         Ok(0) => break,
                         Ok(n) => done += n,
                         Err(e) => return Err(e),

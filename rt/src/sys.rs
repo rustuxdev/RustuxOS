@@ -338,8 +338,18 @@ pub fn fd_ioctl(fd: u64, req: u64, arg: u64) -> Result<u64> {
 pub const AT_FDCWD: u64 = -100i64 as u64;
 
 pub fn openat(dirfd: u64, path: &[u8], flags: u64, mode: u64) -> Result<u64> {
-    // `path` must be NUL-terminated by the caller (rt paths are CString-like internally).
-    sys(nr::OPENAT, dirfd, ptr(path.as_ptr()), flags, mode, 0, 0)
+    // The kernel expects a NUL-terminated string; accept either form and copy into a
+    // bounded stack buffer when termination is missing (PATH_MAX is 4096; longer paths
+    // are rejected outright rather than silently truncated).
+    if path.last() == Some(&0) {
+        return sys(nr::OPENAT, dirfd, ptr(path.as_ptr()), flags, mode, 0, 0);
+    }
+    if path.len() >= 4096 {
+        return Err(crate::error::Error::INVALID);
+    }
+    let mut buf = [0u8; 4096];
+    buf[..path.len()].copy_from_slice(path);
+    sys(nr::OPENAT, dirfd, ptr(buf.as_ptr()), flags, mode, 0, 0)
 }
 
 // ---- time ----
@@ -684,8 +694,10 @@ pub fn newfstatat(dirfd: u64, path: u64, stat: u64, flags: u64) -> Result<()> {
 }
 
 pub fn fstat(fd: u64, stat: u64) -> Result<()> {
-    // newfstatat with AT_EMPTY_PATH on the fd
-    sys(nr::NEWFSTATAT, fd, 0, stat, 0x1000, 0, 0).map(|_| ())
+    // newfstatat with AT_EMPTY_PATH on the fd. Linux still dereferences the path
+    // pointer (it must be a valid empty C string, not NULL) — pass a real NUL.
+    static EMPTY: [u8; 1] = [0];
+    sys(nr::NEWFSTATAT, fd, ptr(EMPTY.as_ptr()), stat, 0x1000, 0, 0).map(|_| ())
 }
 
 pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> Result<()> {

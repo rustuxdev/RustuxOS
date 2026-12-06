@@ -67,8 +67,19 @@ fn ms(ns: u64) -> u64 {
 }
 
 fn load_font(path: &str) -> Option<&'static Font<'static>> {
-    let bytes = vibe_rt::fs::map_static(path).ok()?;
-    vibe_ui::leak_font(bytes)
+    match vibe_rt::fs::map_static(path) {
+        Ok(bytes) => match vibe_ui::leak_font(bytes) {
+            Some(f) => Some(f),
+            None => {
+                println!("compositor: {path}: font parse failed ({} bytes)", bytes.len());
+                None
+            }
+        },
+        Err(e) => {
+            println!("compositor: {path}: open/read: {:?}", e);
+            None
+        }
+    }
 }
 
 /// CPU load from the kernel's per-CPU idle counters.
@@ -170,7 +181,11 @@ struct Compositor {
 fn main() -> i32 {
     let start_ns = Instant::now().as_nanos();
     let mut opts = Options::parse(process::args().skip(1));
-    let (Some(display), Some(input)) = (Display::take_startup(), InputQueue::take_startup()) else {
+    // Startup handles come from init on vibeOS; on Rustux there is no init yet, so a
+    // compositor spawned as pid 1 opens the devices itself.
+    let display = Display::take_startup().or_else(|| Display::open_fb0().ok());
+    let input = InputQueue::take_startup().or_else(|| InputQueue::open_event(0).ok());
+    let (Some(display), Some(input)) = (display, input) else {
         println!("compositor: needs the display and input handles");
         return 1;
     };

@@ -732,17 +732,23 @@ pub fn map_static(path: &str) -> Result<&'static [u8]> {
     if size == 0 {
         return Ok(&[]);
     }
-    let fd = f.fd()?;
-    let a = sys::mmap(
-        0,
-        size as u64,
-        sys::PROT_READ,
-        sys::MAP_PRIVATE,
-        fd,
-        0,
-    )?;
+    // Read into leaked memory rather than mmap: the Rustux kernel has no file-backed
+    // mmap for archive files, and the data is small, static and read-only by contract.
+    let mut buf = alloc::vec::Vec::with_capacity(size);
+    buf.resize(size, 0);
+    let mut off = 0usize;
+    while off < size {
+        match f.read_at(&mut buf[off..], off as u64) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(e) => return Err(e),
+        }
+    }
+    if off != size {
+        return Err(Error::IO);
+    }
     // Deliberately leaked: 'static by contract.
-    Ok(unsafe { core::slice::from_raw_parts(a as *const u8, size) })
+    Ok(alloc::vec::Vec::leak(buf))
 }
 
 // ---- directories ----

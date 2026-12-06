@@ -69,9 +69,10 @@ impl InputQueue {
             path[i] = digits[nd];
             i += 1;
         }
+        path[i] = 0;
         let fd = sys::openat(
             sys::AT_FDCWD,
-            &path[..i],
+            &path[..=i],
             sys::open_flags::O_RDONLY | sys::open_flags::O_CLOEXEC,
             0,
         )?;
