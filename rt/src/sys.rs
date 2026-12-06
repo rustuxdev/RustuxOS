@@ -783,6 +783,38 @@ pub fn channel_write(raw: u32, data: &[u8], handles: &[u32]) -> Result<()> {
     crate::channel::Channel::write_raw(raw, data, &mut hs)
 }
 
+/// The vibeOS object type the kernel reports for a raw fd (fstat's mode-derived kind).
+pub fn fd_obj_type(fd: u64) -> Result<u32> {
+    // struct stat (x86_64): mode lives at offset 24 (u32).
+    #[repr(C, align(8))]
+    struct StatBuf([u8; 144]);
+    let mut st = StatBuf([0; 144]);
+    fstat(fd, &mut st.0 as *mut u8 as u64)?;
+    let mode = u32::from_le_bytes([st.0[24], st.0[25], st.0[26], st.0[27]]);
+    const S_IFMT: u32 = 0o170000;
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFSOCK: u32 = 0o140000;
+    use vibe_abi::obj;
+    Ok(match mode & S_IFMT {
+        // A character device the kernel seeds as a console stream (the serial console);
+        // pipes and sockets are byte streams like channels.
+        S_IFCHR => obj::CONSOLE,
+        S_IFIFO | S_IFSOCK => obj::CHANNEL,
+        S_IFBLK => obj::FILE,
+        _ => obj::FILE,
+    })
+}
+
+/// vibeOS `socket_send`: one send on a raw socket handle, non-blocking when `deadline`
+/// is 0 (the tls stream flushes with 0 and polls for writability itself).
+pub fn socket_send(raw: u32, data: &[u8], deadline: u64) -> Result<usize> {
+    let fd = crate::handle::fd_of(raw)?;
+    let n = sys(nr::SENDTO, fd, ptr(data.as_ptr()), data.len() as u64, 0, 0, 0)?;
+    Ok(n as usize)
+}
+
 /// vibeOS `file_seek`: positional move on a file handle (whence like POSIX: 0/1/2).
 pub fn file_seek(raw: u32, off: i64, whence: u32) -> Result<u64> {
     let fd = crate::handle::fd_of(raw)?;

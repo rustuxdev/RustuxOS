@@ -204,6 +204,19 @@ pub(crate) fn register(obj_type: u32, backing: Backing) -> Result<Handle> {
     out
 }
 
+/// Registers an existing raw fd as a handle of its kernel-reported object type —
+/// for programs that pass their own std streams on to children.
+pub fn register_fd_public(fd: u64) -> Result<Handle> {
+    let (ot, _) = backing_of_fd(fd)?;
+    register(ot, Backing::Fd { fd, aux: 0 })
+}
+
+/// The kernel-reported object type of a raw fd.
+fn backing_of_fd(fd: u64) -> Result<(u32, Backing)> {
+    let ot = crate::sys::fd_obj_type(fd)?;
+    Ok((ot, Backing::Fd { fd, aux: 0 }))
+}
+
 /// Registers a plain fd of the given object type.
 pub(crate) fn register_fd(obj_type: u32, fd: u64) -> Result<Handle> {
     register(obj_type, Backing::Fd { fd, aux: 0 })

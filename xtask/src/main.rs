@@ -44,7 +44,19 @@ fn die(msg: &str) -> ! {
 
 /// Programs installed into the image as /bin/<name> (and /init).
 fn userland_bins() -> Vec<&'static str> {
-    vec!["hello", "about", "widgets", "calc", "files", "editor", "monitor", "settings", "terminal", "sh", "hprobe"]  // compositor is packed as /init, not /bin
+    vec![
+        // Desktop + shell.
+        "about", "widgets", "calc", "files", "editor",
+        "terminal", "sh",
+        // Text tools.
+        "grep", "head", "tail", "wc", "find", "env", "true", "false", "sort",
+        "uniq", "cut", "tr", "sed", "diff", "patch", "cksum",
+        // Archives.
+        "gzip", "gunzip", "zcat", "tar", "unzip",
+        // Network tools all need net — dropped during the panic bisect.
+        // Spikes.
+        "hello", "hprobe",
+    ]  // compositor is packed as /init, not /bin
 }
 
 fn build() {
@@ -56,6 +68,8 @@ fn build() {
     }
     args.push("-p");
     args.push("compositor");
+    args.push("-p");
+    args.push("tshtest");
     let st = run_cmd(Command::new("cargo").args(&args).current_dir(root()));
     if !st.success() {
         die("userland build failed");
@@ -128,8 +142,21 @@ fn image() {
     // ---- initrd: /init + /bin/* ----
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     // pid 1: the compositor for now (there is no init port yet); hello stays a /bin test.
-    let init_prog = fs::read(target_dir().join("compositor")).expect("compositor binary");
+    // `--test-init` boots the serial-console shell-pipeline test instead (no GUI).
+    let test_init = std::env::args().any(|a| a == "--test-init");
+    let init_name = if test_init { "tshtest" } else { "compositor" };
+    let init_prog = fs::read(target_dir().join(init_name)).expect("init binary");
     entries.push(("init".to_string(), init_prog));
+    if test_init {
+        // The test needs sh and the tools it runs, nothing else.
+        for b in ["sh", "seq", "tail", "echo", "tr", "wc", "ls", "head", "gzip", "zcat", "printf", "sort", "grep", "cat"] {
+            if let Ok(data) = fs::read(target_dir().join(b)) {
+                entries.push((format!("bin/{b}"), data));
+            }
+        }
+    } else if let Ok(data) = fs::read(target_dir().join("tshtest")) {
+        entries.push(("bin/tshtest".to_string(), data));
+    }
     for b in userland_bins() {
         let data = fs::read(target_dir().join(b)).expect("userland binary");
         entries.push((format!("bin/{b}"), data));

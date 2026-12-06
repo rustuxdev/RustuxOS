@@ -1,0 +1,13 @@
+[package]
+name = "grep"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "grep"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+vibe-text = { workspace = true }

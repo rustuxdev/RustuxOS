@@ -1237,9 +1237,9 @@ impl Launch<'_> {
         for (k, v) in self.assigns {
             cmd = cmd.env(k, v);
         }
-        cmd = cmd
-            .handle(self.input.duplicate(rights::SAME)?)
-            .handle(self.output.duplicate(rights::SAME)?);
+        // By-ref: the child gets its own duplicate of these fds at spawn; duplicating
+        // here would double every pipeline fd against the kernel's small fd table.
+        cmd = cmd.handle_ref(self.input).handle_ref(self.output);
         let mut ctl = None;
         if let Some(ws) = self.size
             && let Ok((c, h)) = Control::pair()
@@ -1249,7 +1249,7 @@ impl Launch<'_> {
             ctl = Some(c);
         }
         if let Some(e) = self.err {
-            cmd = cmd.stderr(e.duplicate(rights::SAME)?);
+            cmd = cmd.stderr_ref(e);
         }
         cmd.spawn().map(|p| Child::new(p, ctl))
     }

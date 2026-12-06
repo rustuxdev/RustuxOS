@@ -22,6 +22,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cksum"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "compositor"
 version = "0.1.0"
 dependencies = [
@@ -30,6 +37,30 @@ dependencies = [
  "vibe-rt",
  "vibe-ui",
  "vibe-wm",
+]
+
+[[package]]
+name = "curl"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+ "vibe-rt",
+]
+
+[[package]]
+name = "cut"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "diff"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -43,6 +74,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "env"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "false"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "files"
 version = "0.1.0"
 dependencies = [
@@ -53,7 +98,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "find"
+version = "0.1.0"
+dependencies = [
+ "sh",
+ "vibe-rt",
+]
+
+[[package]]
+name = "grep"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "gunzip"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-rt",
+]
+
+[[package]]
+name = "gzip"
+version = "0.1.0"
+dependencies = [
+ "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
+name = "head"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "hello"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "host"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
@@ -67,6 +158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ifconfig"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "monitor"
 version = "0.1.0"
 dependencies = [
@@ -74,6 +172,36 @@ dependencies = [
  "vibe-gfx",
  "vibe-rt",
  "vibe-ui",
+]
+
+[[package]]
+name = "nc"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "patch"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "ping"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "sed"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -97,6 +225,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sort"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "tail"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "tar"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-archive",
+ "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
 name = "terminal"
 version = "0.1.0"
 dependencies = [
@@ -105,6 +258,46 @@ dependencies = [
  "vibe-rt",
  "vibe-term",
  "vibe-ui",
+]
+
+[[package]]
+name = "tr"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "true"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "tshtest"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "uniq"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "unzip"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-archive",
+ "vibe-flate",
+ "vibe-rt",
 ]
 
 [[package]]
@@ -122,6 +315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-archive"
+version = "0.1.0"
+dependencies = [
+ "vibe-flate",
+]
+
+[[package]]
 name = "vibe-crypto"
 version = "0.1.0"
 dependencies = [
@@ -129,8 +329,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-flate"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-gfx"
 version = "0.1.0"
+
+[[package]]
+name = "vibe-html"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+]
 
 [[package]]
 name = "vibe-http"
@@ -166,6 +377,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-text"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-tls"
 version = "0.1.0"
 dependencies = [
@@ -190,6 +405,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "wc"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "web"
+version = "0.1.0"
+dependencies = [
+ "vibe-flate",
+ "vibe-html",
+ "vibe-http",
+ "vibe-rt",
+]
+
+[[package]]
+name = "wget"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+ "vibe-rt",
+]
+
+[[package]]
 name = "widgets"
 version = "0.1.0"
 dependencies = [
@@ -202,3 +442,11 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+
+[[package]]
+name = "zcat"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-rt",
+]

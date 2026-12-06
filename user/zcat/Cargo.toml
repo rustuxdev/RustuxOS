@@ -1,0 +1,14 @@
+[package]
+name = "zcat"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "zcat"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { path = "../../rt" }
+# The program is gzip's, in decompression mode.
+gzip = { path = "../gzip" }

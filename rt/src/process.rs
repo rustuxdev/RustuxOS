@@ -158,11 +158,17 @@ pub struct Command<'a> {
     path: &'a str,
     args: Vec<u8>,
     handles: Vec<Handle>,
+    /// Handles passed by reference ([`Command::handle_ref`]): their raw values ride in
+    /// the startup record, but the caller keeps ownership (and the fd). Our spawn never
+    /// consumes a parent's handle — the child gets its own staged duplicate — so a
+    /// pipeline stage can share the shell's pipe fds without doubling them.
+    handle_refs: Vec<u32>,
     name: &'a str,
     cpu: u32,
     env: crate::env::Changes,
     /// The error stream ([`Command::stderr`]), moved in after the other handles.
     stderr: Option<Handle>,
+    stderr_ref: Option<u32>,
     /// An argument equal to the environment marker, or holding a NUL (the separator of the
     /// startup blob), was given: refused at spawn rather than silently split.
     bad_arg: bool,
@@ -177,10 +183,12 @@ impl<'a> Command<'a> {
             path,
             args: Vec::from(base.as_bytes()),
             handles: Vec::new(),
+            handle_refs: Vec::new(),
             name: "",
             cpu: CPU_ANY,
             env: crate::env::Changes::default(),
             stderr: None,
+            stderr_ref: None,
             bad_arg: false,
         }
     }
@@ -239,11 +247,24 @@ impl<'a> Command<'a> {
         self
     }
 
+    /// Passes `h` by reference: the child gets its own duplicate, the caller keeps the
+    /// handle (and its fd). Same startup-handle order as [`Command::handle`].
+    pub fn handle_ref(mut self, h: &Handle) -> Self {
+        self.handle_refs.push(h.raw());
+        self
+    }
+
     /// Moves `h` into the child as its **error stream**: the startup handle after all the
     /// others (whenever this is called), its index declared in the startup blob
     /// ([`crate::env`]), where the child's [`take_stderr`] finds it.
     pub fn stderr(mut self, h: Handle) -> Self {
         self.stderr = Some(h);
+        self
+    }
+
+    /// [`Command::stderr`] by reference (the caller keeps the handle).
+    pub fn stderr_ref(mut self, h: &Handle) -> Self {
+        self.stderr_ref = Some(h.raw());
         self
     }
 
@@ -278,11 +299,22 @@ impl<'a> Command<'a> {
         if self.args.len() > ARGS_ROOM {
             return Err(crate::Error::TOO_BIG);
         }
-        if let Some(h) = self.stderr.take() {
-            crate::env::declare(&mut self.args, "stderr", self.handles.len());
-            self.handles.push(h);
+        // By-ref handles join the owned ones as raw values: our spawn never consumes a
+        // parent's handle (the child gets its own staged duplicate), so only the raw
+        // value matters. Owned Handles drop at the end of this scope — after the fork —
+        // exactly like before; by-ref ones stay with the caller.
+        let mut raws = core::mem::take(&mut self.handle_refs);
+        for h in &self.handles {
+            raws.push(h.raw());
         }
-        spawn_linux(&self.path, &self.args, &self.handles, &self.env)
+        if let Some(h) = self.stderr.take() {
+            crate::env::declare(&mut self.args, "stderr", raws.len());
+            raws.push(h.raw());
+        } else if let Some(r) = self.stderr_ref.take() {
+            crate::env::declare(&mut self.args, "stderr", raws.len());
+            raws.push(r);
+        }
+        spawn_linux(&self.path, &self.args, &raws, &self.env)
     }
 }
 
@@ -307,7 +339,7 @@ fn write_all_fd(fd: u64, mut buf: &[u8]) -> Result<()> {
 fn spawn_linux(
     path: &str,
     blob: &[u8],
-    handles: &[Handle],
+    handles: &[u32],
     env_changes: &crate::env::Changes,
 ) -> Result<Process> {
     // Kernel MAX_FDS is 16: slots land at fd 3+slot, so slot 12 is the last that fits.
@@ -321,7 +353,7 @@ fn spawn_linux(
     let mut stage_close: Vec<u64> = Vec::new(); // parent copies to close after the fork
     let stderr_slot = crate::env::declared_in(blob, "stderr");
     for (slot, h) in handles.iter().enumerate() {
-        let (obj_type, backing) = backing_of(h.raw())?;
+        let (obj_type, backing) = backing_of(*h)?;
         // Only the standard streams need fixed numbers: slot 0 -> fd 0, slot 1 -> fd 1,
         // the declared error stream -> fd 2. Every other handle keeps whatever staged
         // number it lands on (always >= 3), which the record simply declares.
@@ -457,6 +489,7 @@ fn spawn_linux(
     for fd in stage_close {
         let _ = sys::fd_close(fd);
     }
+
     // The command's handles drop when `self` does: the parent's copies close, leaving the
     // child's — vibeOS move semantics.
     let pidfd = sys::pidfd_open(child)?;

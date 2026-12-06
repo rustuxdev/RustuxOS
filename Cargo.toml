@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtask", "rt", "app", "user/hello", "user/compositor", "user/about", "user/widgets", "user/calc", "user/monitor", "user/settings", "user/files", "user/editor", "user/terminal", "user/sh", "user/hprobe"]
+members = ["xtask", "rt", "app", "user/hello", "user/compositor", "user/about", "user/widgets", "user/calc", "user/monitor", "user/settings", "user/files", "user/editor", "user/terminal", "user/sh", "user/hprobe", "user/grep", "user/head", "user/tail", "user/wc", "user/find", "user/env", "user/true", "user/false", "user/sort", "user/uniq", "user/cut", "user/tr", "user/sed", "user/diff", "user/patch", "user/cksum", "user/gzip", "user/gunzip", "user/zcat", "user/tar", "user/unzip", "user/curl", "user/wget", "user/nc", "user/ifconfig", "user/host", "user/ping", "user/web", "user/tshtest"]
 
 [workspace.package]
 version = "0.1.0"
