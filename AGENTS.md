@@ -167,6 +167,22 @@ The full kernel panic story and live repro are in that report.
   xtask code that builds them.
 - Commit working states as you go; do not push unless asked.
 
+## Phase 6 state (tmpfs /tmp)
+
+- init (and tshtest) mkdir a kernel vdir `/tmp` and mount a tmpfs over it
+  at boot — writable scratch works, verified by the tshtest pipeline
+  (`echo ttmpf > /tmp/tshx && cat /tmp/tshx | tr a-z A-Z` passes,
+  fails=0 across all 7 cases).
+- The kernel's tmpfs mount is uid-0-only, tmpfs-only fstype, target must
+  be an existing vdir — the initrd is read-only and the cpio dir-entry
+  trick does NOT work (a cpio entry named `tmp` counts as a FILE for the
+  mount target check -> ENOTDIR; do not re-add it).
+- /tmp lands mode 0755 root-only (mkdir_p hardcodes 0o755) — fine while
+  everything runs as uid 0; must become 1777 if multiuser arrives.
+- Harness lesson: `cargo xtask run-tests` dies loudly on build failure,
+  so a stale /tmp/qemu-tests.log means the run never happened — always
+  `rm` the log first and never swallow stderr with >/dev/null.
+
 ## Current limitations (by design, do not "fix" accidentally)
 
 - No pointer/mouse input reaches userspace yet: the kernel drops

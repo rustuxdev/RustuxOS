@@ -159,17 +159,30 @@ fn kprobe() {
 
 fn main() -> i32 {
     println!("tshtest: alive");
+    // Writable scratch, same as init does in the desktop boot: mkdir the
+    // vdir first (the mount target must exist), then mount over it.
+    let mk = vibe_rt::fs::raw::mkdir("/tmp");
+    println!("tshtest: mkdir /tmp -> {:?}", mk);
+    let mr = vibe_rt::sys::mount(
+        b"tmpfs\0".as_ptr() as u64,
+        b"/tmp\0".as_ptr() as u64,
+        b"tmpfs\0".as_ptr() as u64,
+        0,
+        0,
+    );
+    println!("tshtest: mount /tmp -> {:?}", mr.map_err(|e| e.0));
     kprobe();
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
-    let cases: [&str; 6] = [
+    let cases: [&str; 7] = [
         "seq 1 5 | tail -2",
         "echo Hello World | tr a-z A-Z | wc -c",
         "ls /bin | head -3",
         "gzip -c /etc/hosts | zcat | wc -c",
         "printf 'b\\nc\\na\\n' | sort | head -1",
         "grep -c bin /etc/apps.conf",
+        "echo ttmpf > /tmp/tshx && cat /tmp/tshx | tr a-z A-Z",
     ];
     for c in cases {
         let code = run(c, &input, &output);
