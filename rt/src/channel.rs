@@ -33,6 +33,14 @@ const KIND_VMO: u32 = 2;
 const HDR_LEN: usize = 12;
 /// Per-handle wire descriptor: kind, obj_type, aux0..aux2.
 const DESC_LEN: usize = 4 + 4 + 8 * 3;
+/// Kernel seqpacket records cap at UNIX_BUF-2 = 4094 framed bytes and the whole
+/// ring is only 4096, so large wire messages are fragmented: the first record
+/// carries the envelope header, descriptors and passed fds, continuations carry
+/// pure payload. 2048 keeps two records in flight in the tiny ring. Weakening:
+/// fragmentation is not atomic across concurrent writers to one end (in practice
+/// each end has a single writer — pipes, accepted service sockets).
+const RECORD_CAP: usize = 2048;
+
 /// Most bytes a wire message can take.
 const WIRE_MAX: usize = HDR_LEN + DESC_LEN * limits::MSG_HANDLES_MAX + limits::MSG_BYTES_MAX;
 
@@ -82,6 +90,36 @@ fn peer_pid(fd: u64) -> Result<u64> {
         &mut len as *mut u32 as u64,
     )?;
     Ok(cred.pid as u64)
+}
+
+/// Waits until the channel is writable or the peer closes — used mid-message, where
+/// SHOULD_WAIT can no longer surface (bytes are already committed to the pipe).
+fn wait_writable(h: u32) -> Result<()> {
+    let mut it = [vibe_abi::WaitItem {
+        handle: h,
+        signals: signals::WRITABLE | signals::PEER_CLOSED,
+        ..Default::default()
+    }];
+    crate::handle::wait_many(&mut it, None)?;
+    if it[0].observed & signals::PEER_CLOSED != 0 {
+        return Err(Error::PEER_CLOSED);
+    }
+    Ok(())
+}
+
+/// Waits until the channel is readable or the peer closes — used mid-message, where
+/// SHOULD_WAIT can no longer surface (bytes of a partial message are already consumed).
+fn wait_readable(h: u32) -> Result<()> {
+    let mut it = [vibe_abi::WaitItem {
+        handle: h,
+        signals: signals::READABLE | signals::PEER_CLOSED,
+        ..Default::default()
+    }];
+    crate::handle::wait_many(&mut it, None)?;
+    if it[0].observed & signals::PEER_CLOSED != 0 {
+        return Err(Error::PEER_CLOSED);
+    }
+    Ok(())
 }
 
 fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
@@ -240,7 +278,27 @@ impl Channel {
         wire.extend_from_slice(&(handles.len() as u32).to_le_bytes());
         wire.extend_from_slice(&descs);
         wire.extend_from_slice(data);
-        send_with_fds(fd, &wire, &fds)?;
+        if wire.len() <= RECORD_CAP {
+            send_with_fds(fd, &wire, &fds)?;
+        } else {
+            // Fragmented send — see RECORD_CAP. The first record carries the fds;
+            // a SHOULD_WAIT there means nothing was committed and propagates, so
+            // the caller's retry restarts cleanly. Mid-message waits are internal:
+            // surfacing SHOULD_WAIT would restart the whole message and corrupt.
+            match send_with_fds(fd, &wire[..RECORD_CAP], &fds) {
+                Err(Error::SHOULD_WAIT) => return Err(Error::SHOULD_WAIT),
+                r => r?,
+            }
+            let mut done = RECORD_CAP;
+            while done < wire.len() {
+                let end = (done + RECORD_CAP).min(wire.len());
+                match send_with_fds(fd, &wire[done..end], &[]) {
+                    Ok(()) => done = end,
+                    Err(Error::SHOULD_WAIT) => wait_writable(h)?,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         for h in handles.drain(..) {
             // Now owned by the message.
             let _ = h.into_raw();
@@ -295,44 +353,70 @@ impl Channel {
 
     pub(crate) fn read_raw(h: u32, buf: &mut Vec<u8>, handles: &mut Vec<Handle>) -> Result<()> {
         let fd = crate::handle::fd_of(h)?;
-        if buf.capacity() < WIRE_MAX {
-            buf.reserve(WIRE_MAX - buf.len());
-        }
-        let cap = buf.capacity();
-        buf.resize(cap.min(WIRE_MAX), 0);
-        let (n, fds) = match recv_with_fds(fd, buf) {
-            Ok(r) => r,
-            Err(e) => {
-                buf.clear();
-                return Err(e);
-            }
-        };
+        // The scratch must never be smaller than a record: seqpacket reads discard
+        // the surplus past the buffer silently. Writers fragment at RECORD_CAP.
+        let mut scratch = [0u8; 4096];
+        let (n, fds) = recv_with_fds(fd, &mut scratch)?;
         if n < HDR_LEN {
-            buf.clear();
             return Err(Error::IO);
         }
-        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-        let nh = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        if magic != WIRE_MAGIC
-            || nh > limits::MSG_HANDLES_MAX
-            || HDR_LEN + nh * DESC_LEN + payload_len > n
-        {
-            buf.clear();
+        let magic = u32::from_le_bytes(scratch[0..4].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(scratch[4..8].try_into().unwrap()) as usize;
+        let nh = u32::from_le_bytes(scratch[8..12].try_into().unwrap()) as usize;
+        if magic != WIRE_MAGIC || nh > limits::MSG_HANDLES_MAX || payload_len > WIRE_MAX {
             return Err(Error::IO);
         }
-        // Parse descriptors.
+        let desc_end = HDR_LEN + nh * DESC_LEN;
+        if desc_end > n {
+            // Our writer always puts the whole header block in the first record;
+            // anything else is a corrupt or foreign peer.
+            return Err(Error::IO);
+        }
+        // Reassemble the payload across continuation records (see RECORD_CAP).
+        buf.clear();
+        buf.extend_from_slice(&scratch[desc_end..n]);
+        while buf.len() < payload_len {
+            let m = match recv_with_fds(fd, &mut scratch) {
+                Ok((m, extra)) => {
+                    // Continuations carry no handles; close any a hostile peer sent.
+                    for f in extra {
+                        let _ = sys::fd_close(f);
+                    }
+                    m
+                }
+                Err(Error::SHOULD_WAIT) => {
+                    // Mid-message: cannot surface SHOULD_WAIT (bytes already consumed)
+                    // — wait for the rest internally.
+                    wait_readable(h)?;
+                    continue;
+                }
+                Err(e) => {
+                    buf.clear();
+                    return Err(e);
+                }
+            };
+            buf.extend_from_slice(&scratch[..m]);
+        }
+        if buf.len() > payload_len {
+            buf.truncate(payload_len);
+        }
+        // The parse below expects one contiguous header+descriptor block; copy it
+        // into buf's front exactly as the single-record layout had it. Descriptors
+        // are parsed from the scratch copy of the first record.
+        // Parse descriptors — from the first record, which carries the whole
+        // header block; `buf` is already the reassembled payload.
+        let first = &scratch[..];
         handles.clear();
         let mut fd_idx = 0usize;
         let mut ok = true;
         let mut need_peer_check = false;
         for i in 0..nh {
             let base = HDR_LEN + i * DESC_LEN;
-            let kind = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
-            let obj_type = u32::from_le_bytes(buf[base + 4..base + 8].try_into().unwrap());
-            let a0 = u64::from_le_bytes(buf[base + 8..base + 16].try_into().unwrap());
-            let a1 = u64::from_le_bytes(buf[base + 16..base + 24].try_into().unwrap());
-            let a2 = u64::from_le_bytes(buf[base + 24..base + 32].try_into().unwrap());
+            let kind = u32::from_le_bytes(first[base..base + 4].try_into().unwrap());
+            let obj_type = u32::from_le_bytes(first[base + 4..base + 8].try_into().unwrap());
+            let a0 = u64::from_le_bytes(first[base + 8..base + 16].try_into().unwrap());
+            let a1 = u64::from_le_bytes(first[base + 16..base + 24].try_into().unwrap());
+            let a2 = u64::from_le_bytes(first[base + 24..base + 32].try_into().unwrap());
             let backing = match kind {
                 KIND_FD => {
                     if fd_idx >= fds.len() {
@@ -393,18 +477,6 @@ impl Channel {
             buf.clear();
             return Err(Error::IO);
         }
-        // Move the payload to the front.
-        let payload_start = HDR_LEN + nh * DESC_LEN;
-        // SAFETY: non-overlapping copy within buf is not guaranteed (ranges overlap when nh
-        // is small) — use copy within the same allocation via ptr::copy (allows overlap).
-        unsafe {
-            core::ptr::copy(
-                buf.as_ptr().add(payload_start),
-                buf.as_mut_ptr(),
-                payload_len,
-            );
-        }
-        buf.truncate(payload_len);
         Ok(())
     }
 
