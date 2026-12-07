@@ -492,12 +492,18 @@ fn spawn_linux(
     let mut path_bytes = Vec::from(path.as_bytes());
     path_bytes.push(0);
 
+    // The fds the child must keep beyond the record: every entry's final fd.
+    // (The stdio ones are below 3 and never swept anyway; the pass-downs at
+    // their staged numbers are exactly what the sweep must not close.)
+    let mut keep: Vec<u64> = entries.iter().filter(|e| e.obj_type != obj::VMO).map(|e| e.fd as u64).collect();
+
     // ---- fork ----
     let child = sys::fork()?;
     if child == 0 {
         child_exec(
             rec_fd,
             &staged,
+            &keep,
             &path_bytes,
             &argv_data,
             &envp_data,
@@ -529,6 +535,7 @@ fn spawn_linux(
 fn child_exec(
     rec_fd: u64,
     staged: &[(u64, u64)],
+    keep: &[u64],
     path: &[u8],
     argv_data: &[u8],
     envp_data: &[u8],
@@ -543,6 +550,19 @@ fn child_exec(
                 sys::raw_syscall(sys::nr::DUP3, src, target, 0, 0, 0, 0);
                 sys::raw_syscall(sys::nr::CLOSE, src, 0, 0, 0, 0, 0);
             }
+        }
+        // fd hygiene: fork inherits every parent fd, but vibeOS spawn passes only
+        // the staged handles — and with the kernel's MAX_FDS=16 a pipeline of
+        // children holding copies of every pipe end exhausts the table instantly
+        // ("prog: LIMIT" at spawn). Close everything that is not a staged target
+        // or the startup record. Stdio below 3 is either staged or intentionally
+        // inherited (the serial console), so the sweep starts at 3.
+        let mut fd = 3u64;
+        while fd < 16 {
+            if fd != rec_fd && !keep.contains(&fd) && !staged.iter().any(|&(_, t)| t == fd) {
+                sys::raw_syscall(sys::nr::CLOSE, fd, 0, 0, 0, 0, 0);
+            }
+            fd += 1;
         }
         let _ = rec_fd; // already at its final number; survives exec (non-CLOEXEC)
         if cwd.len() > 1 {

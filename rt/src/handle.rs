@@ -401,6 +401,9 @@ struct VmoBacking {
     len: usize,
     borrows: usize,
     handle_open: bool,
+    /// Live borrow ranges as (offset, len, writable) — the overlap oracle for
+    /// protection application (see vmo.rs). Bounded; overflow behaves as overlap.
+    ranges: [(usize, usize, bool); 8],
 }
 static VMO_BACKINGS: crate::sync::Mutex<[Option<VmoBacking>; 32]> = crate::sync::Mutex::new([None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
 
@@ -413,7 +416,13 @@ fn backing_releasable(b: &VmoBacking) -> bool {
 pub(crate) fn backing_register(ptr: usize, len: usize) {
     let mut t = VMO_BACKINGS.lock();
     if let Some(e) = t.iter_mut().find(|e| e.is_none()) {
-        *e = Some(VmoBacking { ptr, len, borrows: 0, handle_open: true });
+        *e = Some(VmoBacking {
+            ptr,
+            len,
+            borrows: 0,
+            handle_open: true,
+            ranges: [(0, 0, false); 8],
+        });
     }
 }
 
@@ -438,15 +447,58 @@ fn backing_handle_close(ptr: usize) {
 
 /// A borrow mapping appeared over the backing at `ptr`.
 pub(crate) fn backing_borrow_inc(ptr: usize) {
+    backing_borrow_inc_ranged(ptr, 0, 0, false);
+}
+
+/// [`backing_borrow_inc`] with the range recorded for the overlap oracle.
+pub(crate) fn backing_borrow_inc_ranged(ptr: usize, off: usize, len: usize, writable: bool) {
     let mut t = VMO_BACKINGS.lock();
     for e in t.iter_mut() {
         if let Some(b) = e {
             if b.ptr == ptr {
                 b.borrows += 1;
+                if len != 0 {
+                    if let Some(r) = b.ranges.iter_mut().find(|r| r.1 == 0) {
+                        *r = (off, len, writable);
+                    }
+                }
                 return;
             }
         }
     }
+}
+
+/// A borrow mapping died: drops its range record too.
+pub(crate) fn backing_borrow_dec_ranged(ptr: usize, off: usize) {
+    let mut t = VMO_BACKINGS.lock();
+    for e in t.iter_mut() {
+        if let Some(b) = e {
+            if b.ptr == ptr {
+                if let Some(r) = b.ranges.iter_mut().find(|r| r.0 == off && r.1 != 0) {
+                    *r = (0, 0, false);
+                }
+                break;
+            }
+        }
+    }
+    drop(t);
+    backing_borrow_dec(ptr);
+}
+
+/// Would pages of a borrow at (off,len,writable) overlap a live borrow of DIFFERENT
+/// writability? Then protections cannot be applied honestly (they share the pages).
+pub(crate) fn backing_prot_conflicts(ptr: usize, off: usize, len: usize, writable: bool) -> bool {
+    let t = VMO_BACKINGS.lock();
+    for e in t.iter() {
+        if let Some(b) = e {
+            if b.ptr == ptr {
+                return b.ranges.iter().any(|&(ro, rl, rw)| {
+                    rl != 0 && rw != writable && off < ro + rl && ro < off + len
+                });
+            }
+        }
+    }
+    false
 }
 
 /// A borrow mapping died: unmaps the pages when the backing is fully released.

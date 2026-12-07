@@ -319,7 +319,30 @@ pub fn fd_read(fd: u64, buf: &mut [u8]) -> Result<usize> {
 }
 
 pub fn fd_write(fd: u64, buf: &[u8]) -> Result<usize> {
-    sys(nr::WRITE, fd, ptr(buf.as_ptr()), buf.len() as u64, 0, 0, 0).map(|n| n as usize)
+    // The kernel caps one seqpacket record at UNIX_BUF-2 = 4094 bytes (EMSGSIZE
+    // above) and sh pipelines are seqpacket sockets — a stream write must chunk.
+    // Chunking regular files too is harmless: Linux writes may always return
+    // short, and full writes stay single-syscall under the cap. A failure after
+    // progress reports the progress, exactly like a Linux partial write.
+    const CHUNK: usize = 4094;
+    if buf.len() <= CHUNK {
+        return sys(nr::WRITE, fd, ptr(buf.as_ptr()), buf.len() as u64, 0, 0, 0).map(|n| n as usize);
+    }
+    let mut done = 0usize;
+    while done < buf.len() {
+        let end = (done + CHUNK).min(buf.len());
+        match sys(nr::WRITE, fd, ptr(buf[done..].as_ptr()), (end - done) as u64, 0, 0, 0) {
+            Ok(0) => break,
+            Ok(k) => done += k as usize,
+            Err(e) => {
+                if done > 0 {
+                    return Ok(done);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(done)
 }
 
 pub fn fd_pread(fd: u64, buf: &mut [u8], off: u64) -> Result<usize> {
@@ -786,10 +809,12 @@ pub fn clone(flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> Result<u
 pub fn getrandom(buf: &mut [u8]) -> Result<()> {
     let mut done = 0;
     while done < buf.len() {
+        // The kernel caps one getrandom at 4096 bytes (EINVAL above).
+        let want = (buf.len() - done).min(4096);
         let n = sys(
             nr::GETRANDOM,
             ptr_mut(buf[done..].as_mut_ptr()),
-            (buf.len() - done) as u64,
+            want as u64,
             0,
             0,
             0,
@@ -1474,6 +1499,15 @@ pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
             } else {
                 vm_map(a[0] as u32, a[1] as usize, a[2] as usize, a[3] as u32, a[4] as usize)
                     .map(|x| x as u64)
+            }
+        }
+        v::RANDOM => {
+            if !mem_valid(a[0], a[1]) {
+                Err(Error::FAULT)
+            } else {
+                // SAFETY: mem_valid probed the range present.
+                let buf = unsafe { core::slice::from_raw_parts_mut(a[0] as *mut u8, a[1] as usize) };
+                crate::random::fill(buf).map(|_| a[1])
             }
         }
         v::VM_UNMAP => vm_unmap(a[0] as usize, a[1] as usize),

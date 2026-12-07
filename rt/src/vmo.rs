@@ -148,10 +148,30 @@ impl Vmo {
                 if prot & WRITE != 0 {
                     // writable is fine — it's our own memory either way
                 }
-                crate::handle::backing_borrow_inc(ptr);
+                // Apply the requested protection to the borrowed pages — the
+                // backing is created RW, and borrows conflate mapping with
+                // backing, so this is the only place a read-only mapping can
+                // become one. PORT deviation: overlapping borrows share the
+                // pages' current protection (last mapper wins) until the
+                // shm-backed redesign lands.
+                let mlen = len.next_multiple_of(vm::PAGE_SIZE).min(vl - offset);
+                // Protections apply only when no live overlapping borrow disagrees
+                // — shared pages cannot be both writable and not (the borrow-model
+                // conflation; the shm redesign resolves it).
+                if !crate::handle::backing_prot_conflicts(ptr, offset, mlen, prot & WRITE != 0) {
+                    let mut pf = 0u64;
+                    if prot & READ != 0 {
+                        pf |= sys::PROT_READ;
+                    }
+                    if prot & WRITE != 0 {
+                        pf |= 2; // PROT_WRITE
+                    }
+                    sys::mprotect((ptr + offset) as *mut u8, mlen, pf)?;
+                }
+                crate::handle::backing_borrow_inc_ranged(ptr, offset, mlen, prot & WRITE != 0);
                 Ok(Mapping {
                     addr: ptr + offset,
-                    len: len.next_multiple_of(vm::PAGE_SIZE).min(vl - offset),
+                    len: mlen,
                     owned: false,
                     backing: ptr,
                     can_write: crate::handle::has_rights(self.0.raw(), vibe_abi::rights::WRITE),
@@ -353,7 +373,7 @@ impl Drop for Mapping {
         if self.owned {
             let _ = sys::munmap(self.addr as *mut u8, self.len);
         } else if self.backing != 0 {
-            crate::handle::backing_borrow_dec(self.backing);
+            crate::handle::backing_borrow_dec_ranged(self.backing, self.addr - self.backing);
         }
     }
 }

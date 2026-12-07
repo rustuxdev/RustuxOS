@@ -171,6 +171,17 @@ fn main() -> i32 {
         0,
     );
     println!("tshtest: mount /tmp -> {:?}", mr.map_err(|e| e.0));
+    // /data is vibeOS's persistent volume; in the port it is a tmpfs (no
+    // persistent disk yet — Phase 6), enough for tests and shell scratch.
+    let _ = vibe_rt::fs::raw::mkdir("/data");
+    let dr = vibe_rt::sys::mount(
+        b"tmpfs\0".as_ptr() as u64,
+        b"/data\0".as_ptr() as u64,
+        b"tmpfs\0".as_ptr() as u64,
+        0,
+        0,
+    );
+    println!("tshtest: mount /data -> {:?}", dr.map_err(|e| e.0));
     kprobe();
     let input = console_handle(0);
     let output = console_handle(1);
@@ -195,9 +206,25 @@ fn main() -> i32 {
     // The ported vibeOS suite: runs whatever is portable in this environment (no display,
     // no /data, no network beyond loopback — those tests skip or fail individually).
     println!("tshtest: running /bin/tests");
-    // PORT: mem::-filter is a temporary kernel-panic workaround (AF_UNIX sockets
-    // panic the post-BKL kernel) — revert to a bare /bin/tests once fixed.
-    let code = run("/bin/tests mem::", &input, &output);
-    println!("tshtest: /bin/tests -> {}", code);
+    // PORT: the module sweep is a kernel-panic workaround — AF_UNIX sockets panic
+    // the post-BKL kernel, and a kernel panic kills the whole VM, so only
+    // socket-free modules run, ordered by confidence. Revert to a bare
+    // /bin/tests once the kernel lands the fd-table fix.
+    let mods = ["mem::", "crypto::", "text::", "archive::", "fs::", "term::", "basic::", "sched::"];
+    let mut tfails = 0;
+    for m in mods {
+        // no format! in this no_std binary — fixed-size command buffer
+        let mut cmd = [0u8; 32];
+        let c = b"/bin/tests ";
+        cmd[..c.len()].copy_from_slice(c);
+        cmd[c.len()..c.len() + m.len()].copy_from_slice(m.as_bytes());
+        let cmd = core::str::from_utf8(&cmd[..c.len() + m.len()]).unwrap();
+        let code = run(cmd, &input, &output);
+        println!("tshtest: {} -> {}", m, code);
+        if code != 0 {
+            tfails += 1;
+        }
+    }
+    println!("tshtest: module sweep done, failing modules: {}", tfails);
     if fails > 0 { 1 } else { 0 }
 }

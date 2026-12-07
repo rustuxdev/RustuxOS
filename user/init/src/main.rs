@@ -368,7 +368,7 @@ fn main() {
     // Writable scratch space: a tmpfs over /tmp. The kernel has no mkdir in the
     // read-only initrd root, but VDIRS dirs are kernel-created — mkdir first,
     // then mount over it. Root-only in the kernel; pid 1 is root. Non-fatal.
-    let _ = vibe_rt::fs::raw::mkdir("/tmp");
+    let mk = vibe_rt::fs::raw::mkdir("/tmp");
     let r = vibe_rt::sys::mount(
         b"tmpfs\0".as_ptr() as u64,
         b"/tmp\0".as_ptr() as u64,
@@ -376,7 +376,21 @@ fn main() {
         0,
         0,
     );
-    println!("init: tmpfs /tmp -> {:?}", r.is_ok());
+    println!(
+        "init: mkdir /tmp -> {:?}, tmpfs mount -> {:?}",
+        mk.map_err(|e| e.0),
+        r.map_err(|e| e.0)
+    );
+    // vibeOS's persistent /data volume is a tmpfs here until a real disk arrives.
+    let _ = vibe_rt::fs::raw::mkdir("/data");
+    let dr = vibe_rt::sys::mount(
+        b"tmpfs\0".as_ptr() as u64,
+        b"/data\0".as_ptr() as u64,
+        b"tmpfs\0".as_ptr() as u64,
+        0,
+        0,
+    );
+    println!("init: tmpfs /data -> {:?}", dr.is_ok());
 
     if let Some(filter) = value(&args, "utest") {
         run_tests(root, &dev, filter, sshd_manager(&args));

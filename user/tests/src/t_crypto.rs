@@ -699,7 +699,9 @@ fn stack_residue() {
 /// time, so the process-wide counters move only for this one.
 fn erasure_layers() {
     use core::sync::atomic::Ordering::Relaxed;
-    use port_testing::{ERASURES_CHECKED, ERASURES_MISSED, STACK_SCRUBS};
+    // The counters are arch-independent atomics — the aarch64-only pieces of the
+    // original are the dead-stack readers (stubbed above), not these probes.
+    use vibe_crypto::testing::{ERASURES_CHECKED, ERASURES_MISSED, STACK_SCRUBS};
     let (checked, scrubs, missed) = (
         ERASURES_CHECKED.load(Relaxed),
         STACK_SCRUBS.load(Relaxed),
