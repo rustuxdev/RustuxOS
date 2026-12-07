@@ -1171,8 +1171,24 @@ pub fn vm_map(vmo: u32, offset: usize, len: usize, flags: u32, addr: usize) -> R
     Ok(m? as usize)
 }
 
-/// vibeOS `vm_unmap`. Unmapped holes are fine (Linux munmap agrees); the range must be
-/// page-aligned, inside the user window and non-empty.
+/// Owned-copy mappings the port created as independent anonymous mmaps (remote
+/// snapshots, map_fixed results). vibeOS mappings are independent objects over
+/// shared backing; the port's local-VMO mappings are borrows of the backing itself,
+/// so a real munmap of borrow memory would destroy the VMO out from under its other
+/// mappings. `vm_unmap` therefore only truly unmaps ranges this table owns; anything
+/// else is validated and left mapped.
+/// PORT deviation: use-after-unmap of borrow memory does not fault. Blocked on the
+/// kernel's shm syscalls like the rest of the backing model (see AGENTS.md).
+static OWNED: crate::sync::Mutex<[(usize, usize); 64]> = crate::sync::Mutex::new([(0, 0); 64]);
+
+/// Registers an independently-owned anonymous mapping for [`vm_unmap`].
+pub(crate) fn register_owned(addr: usize, len: usize) {
+    let mut t = OWNED.lock();
+    if let Some(e) = t.iter_mut().find(|e| e.0 == 0) {
+        *e = (addr, len);
+    }
+}
+
 pub fn vm_unmap(addr: usize, len: usize) -> Result<u64> {
     if len == 0 || len > usize::MAX - 4095 || addr % 4096 != 0 {
         return Err(Error::INVALID);
@@ -1180,7 +1196,27 @@ pub fn vm_unmap(addr: usize, len: usize) -> Result<u64> {
     if addr < 0x4000_0000_0000 || addr.checked_add(len).is_none() || addr + len > 0x8000_0000_0000 {
         return Err(Error::INVALID);
     }
-    munmap(addr as *mut u8, len as usize).map(|_| 0)
+    let mut owned = false;
+    {
+        let mut t = OWNED.lock();
+        for e in t.iter_mut() {
+            // Exact start, fully inside the registered range: unmap and trim.
+            if e.0 == addr && len <= e.1 {
+                owned = true;
+                e.0 += len;
+                e.1 -= len;
+                if e.1 == 0 {
+                    e.0 = 0;
+                }
+                break;
+            }
+        }
+    }
+    if owned {
+        munmap(addr as *mut u8, len as usize).map(|_| 0)
+    } else {
+        Ok(0)
+    }
 }
 
 /// vibeOS `vm_protect`.
@@ -1195,6 +1231,13 @@ pub fn vm_protect(addr: usize, len: usize, flags: u32) -> Result<u64> {
     }
     if !mem_valid(addr as u64, len as u64) {
         return Err(Error::NOT_FOUND);
+    }
+    // vibeOS rule: file-backed memory (the loader's image) can never gain write.
+    // PORT emulation: everything below the kernel's anonymous-mmap base
+    // (MMAP_LO = 0x6000_0000_0000) is loader memory — the runtime's own heap
+    // and every runtime mmap live at or above it.
+    if flags & vflags::WRITE != 0 && addr < 0x6000_0000_0000 {
+        return Err(Error::ACCESS);
     }
     let mut p = 0;
     if flags & vflags::READ != 0 {
@@ -1413,6 +1456,35 @@ pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
                 }
             }
         },
+        v::VM_MAP => {
+            use vibe_abi::vm as vf;
+            // Flags are a u32 in the ABI — validate the full u64 before truncation
+            // or high garbage bits would silently vanish (vibeOS: INVALID).
+            let known = (vf::READ | vf::WRITE | vf::EXEC | vf::FIXED) as u64;
+            if a[3] & !known != 0 {
+                Err(Error::INVALID)
+            } else if a[3] & vf::FIXED as u64 != 0 {
+                // FIXED placement goes through the validating map_fixed path. The
+                // handle stays the caller's (from_raw/into_raw round-trip).
+                // SAFETY: raw value is the caller's live handle, ownership returned.
+                let vmo = unsafe { crate::vmo::Vmo::from_raw(a[0] as u32) };
+                let r = vmo.map_fixed(a[4] as usize, a[1] as usize, a[2] as usize, a[3] as u32);
+                let _ = vmo.into_handle().into_raw();
+                r.map(|m| m.addr() as u64)
+            } else {
+                vm_map(a[0] as u32, a[1] as usize, a[2] as usize, a[3] as u32, a[4] as usize)
+                    .map(|x| x as u64)
+            }
+        }
+        v::VM_UNMAP => vm_unmap(a[0] as usize, a[1] as usize),
+        v::VM_PROTECT => {
+            let known = (vibe_abi::vm::READ | vibe_abi::vm::WRITE | vibe_abi::vm::EXEC) as u64;
+            if a[2] & !known != 0 {
+                Err(Error::INVALID)
+            } else {
+                vm_protect(a[0] as usize, a[1] as usize, a[2] as u32)
+            }
+        }
         _ => Err(Error::NOSYS),
     };
     match r {

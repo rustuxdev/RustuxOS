@@ -288,6 +288,16 @@ pub(crate) fn backing_of(raw: u32) -> Result<(u32, Backing)> {
     r
 }
 
+/// Whether a raw handle carries every right in `need` — false on any missing right
+/// or a dead handle (the non-erroring sibling of [`require_rights`]).
+pub(crate) fn has_rights(raw: u32, need: u32) -> bool {
+    TABLE_LOCK.lock();
+    let r = lookup(raw).map(|s| s.rights);
+    // SAFETY: copied under the lock.
+    unsafe { TABLE_LOCK.unlock() };
+    r.map(|have| have & need == need).unwrap_or(false)
+}
+
 /// Validates that a raw handle exists and carries every right in `need` — the enforcement
 /// point the raw-syscall shims share (metadata-level, see Slot::rights).
 pub(crate) fn require_rights(raw: u32, need: u32) -> Result<()> {
@@ -382,14 +392,90 @@ pub(crate) fn release(raw: u32) -> Result<(u32, Backing)> {
     out
 }
 
+/// Lifetime ledger for local VMO backing memory. vibeOS object semantics: the
+/// pages die when the last handle AND the last mapping are both gone — a mapping
+/// alone keeps them alive. The port's borrow mappings point straight into the
+/// backing, so the backing may be unmapped only when nothing borrows it.
+struct VmoBacking {
+    ptr: usize,
+    len: usize,
+    borrows: usize,
+    handle_open: bool,
+}
+static VMO_BACKINGS: crate::sync::Mutex<[Option<VmoBacking>; 32]> = crate::sync::Mutex::new([None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
+
+/// True when the pages may be unmapped now (no open handle, no borrows).
+fn backing_releasable(b: &VmoBacking) -> bool {
+    !b.handle_open && b.borrows == 0
+}
+
+/// Registers a fresh backing at creation (handle open, no borrows).
+pub(crate) fn backing_register(ptr: usize, len: usize) {
+    let mut t = VMO_BACKINGS.lock();
+    if let Some(e) = t.iter_mut().find(|e| e.is_none()) {
+        *e = Some(VmoBacking { ptr, len, borrows: 0, handle_open: true });
+    }
+}
+
+/// The last handle closed: unmaps the pages now if nothing borrows them.
+fn backing_handle_close(ptr: usize) {
+    let mut t = VMO_BACKINGS.lock();
+    for e in t.iter_mut() {
+        if let Some(b) = e {
+            if b.ptr == ptr {
+                b.handle_open = false;
+                if backing_releasable(b) {
+                    let (p, l) = (b.ptr, b.len);
+                    *e = None;
+                    drop(t);
+                    let _ = sys::munmap(p as *mut u8, l);
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// A borrow mapping appeared over the backing at `ptr`.
+pub(crate) fn backing_borrow_inc(ptr: usize) {
+    let mut t = VMO_BACKINGS.lock();
+    for e in t.iter_mut() {
+        if let Some(b) = e {
+            if b.ptr == ptr {
+                b.borrows += 1;
+                return;
+            }
+        }
+    }
+}
+
+/// A borrow mapping died: unmaps the pages when the backing is fully released.
+pub(crate) fn backing_borrow_dec(ptr: usize) {
+    let mut t = VMO_BACKINGS.lock();
+    for e in t.iter_mut() {
+        if let Some(b) = e {
+            if b.ptr == ptr {
+                b.borrows = b.borrows.saturating_sub(1);
+                if backing_releasable(b) {
+                    let (p, l) = (b.ptr, b.len);
+                    *e = None;
+                    drop(t);
+                    let _ = sys::munmap(p as *mut u8, l);
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Closes a backing's kernel resources.
 fn close_backing(backing: Backing) {
     match backing {
         Backing::Fd { fd, .. } => {
             let _ = sys::fd_close(fd);
         }
-        Backing::VmoLocal { ptr, len } => {
-            let _ = sys::munmap(ptr as *mut u8, len);
+        Backing::VmoLocal { ptr, .. } => {
+            backing_handle_close(ptr);
         }
         _ => {}
     }

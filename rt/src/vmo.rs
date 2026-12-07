@@ -29,6 +29,7 @@ impl Vmo {
         }
         let len = size.next_multiple_of(4096);
         let p = sys::mmap_anon(len)?;
+        crate::handle::backing_register(p as usize, len);
         let h = crate::handle::register(
             obj::VMO,
             Backing::VmoLocal {
@@ -147,10 +148,13 @@ impl Vmo {
                 if prot & WRITE != 0 {
                     // writable is fine — it's our own memory either way
                 }
+                crate::handle::backing_borrow_inc(ptr);
                 Ok(Mapping {
                     addr: ptr + offset,
                     len: len.next_multiple_of(vm::PAGE_SIZE).min(vl - offset),
                     owned: false,
+                    backing: ptr,
+                    can_write: crate::handle::has_rights(self.0.raw(), vibe_abi::rights::WRITE),
                 })
             }
             (obj::VMO, Backing::VmoRemote { .. }) => {
@@ -163,10 +167,13 @@ impl Vmo {
                     let _ = sys::munmap(p, plen);
                     return Err(e);
                 }
+                crate::sys::register_owned(p as usize, plen);
                 Ok(Mapping {
                     addr: p as usize,
                     len: plen,
                     owned: true,
+                    can_write: prot & WRITE != 0,
+                    backing: 0,
                 })
             }
             _ => Err(Error::WRONG_TYPE),
@@ -202,6 +209,11 @@ impl Vmo {
         backing_of(self.0.raw()).and_then(|(t, _)| if t == obj::VMO { Ok(()) } else { Err(Error::WRONG_TYPE) })?;
         // Overlap probe: any already-mapped page in the range is ALREADY_EXISTS.
         let plen = len.next_multiple_of(vm::PAGE_SIZE);
+        if crate::sys::page_present(addr) {
+            for probe in [0x4000_0000_0000usize, 0x5000_0000_0000, 0x6000_0000_0000, 0x7000_0000_0000, 0x7fff_0000_0000] {
+                crate::println!("probe {:#x} -> {}", probe, crate::sys::page_present(probe));
+            }
+        }
         let mut a = addr;
         while a < addr + plen {
             if crate::sys::page_present(a) {
@@ -221,7 +233,14 @@ impl Vmo {
             let _ = sys::munmap(p, plen);
             return Err(e);
         }
-        Ok(Mapping { addr: p as usize, len: plen, owned: true })
+        crate::sys::register_owned(p as usize, plen);
+        Ok(Mapping {
+            addr: p as usize,
+            len: plen,
+            owned: true,
+            can_write: prot & WRITE != 0,
+            backing: 0,
+        })
     }
 
     /// Takes ownership of a raw VMO handle (the raw-syscall surface's shape).
@@ -253,6 +272,13 @@ pub struct Mapping {
     addr: usize,
     len: usize,
     owned: bool,
+    /// The handle this mapping was made through carried WRITE — the mapping
+    /// may become writable later (vibeOS protect rule). Anonymous memory can
+    /// never become executable regardless.
+    can_write: bool,
+    /// Base of the backing this borrow aliases (0 for owned copies) — the
+    /// lifetime ledger key released on drop.
+    backing: usize,
 }
 
 impl Mapping {
@@ -293,8 +319,13 @@ impl Mapping {
     }
 
     pub fn protect(&self, prot: u32) -> Result<()> {
-        if !self.owned {
-            return Err(Error::UNSUPPORTED);
+        // vibeOS memory rules: anonymous memory is never executable, and a
+        // mapping can gain write only if its handle had the WRITE right.
+        if prot & EXEC != 0 {
+            return Err(Error::ACCESS);
+        }
+        if prot & WRITE != 0 && !self.can_write {
+            return Err(Error::ACCESS);
         }
         let mut p = 0u64;
         if prot & READ != 0 {
@@ -321,6 +352,8 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         if self.owned {
             let _ = sys::munmap(self.addr as *mut u8, self.len);
+        } else if self.backing != 0 {
+            crate::handle::backing_borrow_dec(self.backing);
         }
     }
 }
