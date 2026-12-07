@@ -186,7 +186,7 @@ fn main() -> i32 {
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
-    let cases: [&str; 7] = [
+    let cases: [&str; 8] = [
         "seq 1 5 | tail -2",
         "echo Hello World | tr a-z A-Z | wc -c",
         "ls /bin | head -3",
@@ -194,6 +194,7 @@ fn main() -> i32 {
         "printf 'b\\nc\\na\\n' | sort | head -1",
         "grep -c bin /etc/apps.conf",
         "echo ttmpf > /tmp/tshx && cat /tmp/tshx | tr a-z A-Z",
+        "wc -c < /etc/hosts",
     ];
     for c in cases {
         let code = run(c, &input, &output);
