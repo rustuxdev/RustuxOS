@@ -520,7 +520,11 @@ impl File {
     /// The file as a memory object: contents copied into anonymous memory (read-only use:
     /// fonts, images — the vibeOS file VMO is read-only for our users too).
     pub fn vmo(&self) -> Result<Vmo> {
-        let size = self.metadata()?.len() as usize;
+        let meta = self.metadata()?;
+        if meta.kind == KIND_DIR {
+            return Err(Error::IS_DIR);
+        }
+        let size = meta.len() as usize;
         let v = Vmo::create(size.max(1))?;
         if size > 0 {
             let m = v.map(0, size, vibe_abi::vm::WRITE)?;
@@ -792,6 +796,9 @@ pub struct ReadDir {
     pos: usize,
     end: usize,
     base: String,
+    // vibeOS semantics: directory listings are sorted by name. The Linux ABI
+    // makes no ordering promise, so entries are drained, sorted and replayed.
+    sorted: Option<Vec<Result<DirEntry>>>,
 }
 
 impl ReadDir {
@@ -809,6 +816,38 @@ const DT_BLK: u8 = 6;
 impl Iterator for ReadDir {
     type Item = Result<DirEntry>;
     fn next(&mut self) -> Option<Self::Item> {
+        if self.sorted.is_none() {
+            let mut all: Vec<Result<DirEntry>> = Vec::new();
+            while let Some(e) = self.next_raw() {
+                all.push(e);
+            }
+            // Errors ride along in entry order at their position — but the
+            // names must still come out sorted. Partition: errors first in
+            // encounter order (they end iteration upstream anyway), then
+            // sorted entries.
+            let mut errs = Vec::new();
+            let mut oks = Vec::new();
+            for e in all {
+                match e {
+                    Ok(_) => oks.push(e),
+                    Err(_) => errs.push(e),
+                }
+            }
+            oks.sort_by(|a, b| {
+                let an = a.as_ref().map(|d| d.name.clone()).unwrap_or_default();
+                let bn = b.as_ref().map(|d| d.name.clone()).unwrap_or_default();
+                an.cmp(&bn)
+            });
+            errs.extend(oks);
+            errs.reverse();
+            self.sorted = Some(errs);
+        }
+        self.sorted.as_mut().and_then(|s| s.pop())
+    }
+}
+
+impl ReadDir {
+    fn next_raw(&mut self) -> Option<Result<DirEntry>> {
         loop {
             if self.pos >= self.end {
                 self.buf.resize(4096, 0);
@@ -891,6 +930,7 @@ pub fn read_dir(path: &str) -> Result<ReadDir> {
         pos: 0,
         end: 0,
         base: a.into_owned(),
+        sorted: None,
     })
 }
 

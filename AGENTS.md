@@ -150,6 +150,20 @@ The full kernel panic story and live repro are in that report.
 - User VA window 0x4000_0000_0000..0x8000_0000_0000; ET_DYN loaded at
   LOAD_BIAS 0x5555_0000_0000.
 
+## Kernel seqpacket caps that shape the channel wire (verified by probe 2026-12-07)
+
+- `write(2)`/`sendto(2)` on a seqpacket unix socket frame one record per
+  call, cap UNIX_BUF-2 = 4094 payload bytes, direct from user memory.
+- `sendmsg(2)` on unix sockets stages the payload in a **1024-byte stack
+  buffer** kernel-side — EMSGSIZE past 1024 regardless of ring space.
+  Linux has no such cap; documented in the kernel report. Therefore:
+  fd-carrying records (SCM_RIGHTS, sendmsg-only) cap at 1024, byte-only
+  records go through sendto at RECORD_CAP 2048 (pipelining in the 4096
+  ring — a record above half the ring serialises writer/reader).
+- rt/src/channel.rs fragments wire messages at those caps and reassembles
+  on read; mid-message SHOULD_WAIT waits internally (never surfaces,
+  would corrupt the stream).
+
 ## Working rules (adopted from linux-rust AGENTS.md)
 
 - Unless otherwise specified, all code is Rust.

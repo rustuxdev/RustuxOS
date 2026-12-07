@@ -38,6 +38,126 @@ fn run(cmd: &str, input: &vibe_rt::Handle, output: &vibe_rt::Handle) -> i32 {
     }
 }
 
+
+/// In-process channel fragmentation probe: verifies the RECORD_CAP wire
+/// fragmentation byte-exactly, isolating rt-channel behavior from spawn/sh.
+fn chanprobe() {
+    use vibe_rt::channel::Channel;
+    let (w, r) = match Channel::create() {
+        Ok(p) => p,
+        Err(e) => {
+            println!("chanprobe: create {:?}", e);
+            return;
+        }
+    };
+    let mut hs: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut hh: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+    // 0. raw sendmsg size bisect — the kernel's actual seqpacket record cap,
+    // draining the ring between tries so free space is constant.
+    if let Ok(fd) = vibe_rt::handle::fd_of(w.as_handle().raw()) {
+        if let Ok(rfd) = vibe_rt::handle::fd_of(r.as_handle().raw()) {
+            let payload = alloc::vec![0x11u8; 4200];
+            let mut drain = [0u8; 4200];
+            for size in [256usize, 1024, 2036, 2048, 3000, 4094] {
+                let r = vibe_rt::sys::sendmsg_slice(fd, &payload[..size]);
+                // drain whatever landed so the next try sees an empty ring
+                loop {
+                    match vibe_rt::sys::recvmsg_slice(rfd, &mut drain) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                println!("chanprobe: raw sendmsg {} -> {:?}", size, r.map_err(|e| e.0));
+            }
+        }
+    }
+    // 1. single-record small message
+    let small = alloc::vec![0x5au8; 100];
+    let wr = w.write(&small, &mut hs);
+    let rd = r.read(&mut buf, &mut hh);
+    println!(
+        "chanprobe: small wr={:?} rd={:?} len={} ok={}",
+        wr.err(),
+        rd.err(),
+        buf.len(),
+        buf == small
+    );
+    // 2. boundary: wire exactly one record (payload 2036 + hdr 12 = 2048)
+    let edge = alloc::vec![0x6bu8; 2036];
+    let wr = w.write(&edge, &mut hs);
+    buf.clear();
+    let rd = r.read(&mut buf, &mut hh);
+    println!(
+        "chanprobe: edge wr={:?} rd={:?} len={} ok={}",
+        wr.err(),
+        rd.err(),
+        buf.len(),
+        buf == edge
+    );
+    // 3. two-fragment message (3000 bytes -> wire 3012 -> 2048 + 964)
+    let two = alloc::vec![0x7cu8; 3000];
+    let wr = w.write(&two, &mut hs);
+    buf.clear();
+    let rd = r.read(&mut buf, &mut hh);
+    println!(
+        "chanprobe: two-frag wr={:?} rd={:?} len={} ok={}",
+        wr.err(),
+        rd.err(),
+        buf.len(),
+        buf == two
+    );
+    // 4. big 64KiB message: far beyond the 4KiB ring — writer must block for
+    // ring space, so write from a thread and read here.
+    let big: alloc::vec::Vec<u8> = (0..16384u32).map(|i| (i % 251) as u8).collect();
+    let biglen = big.len();
+    let t = vibe_rt::thread::spawn(move || {
+        let mut hs: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+        w.write_blocking(&big, &mut hs)
+    });
+    buf.clear();
+    // read is nonblocking: retry SHOULD_WAIT while the writer thread blocks
+    // for ring space — but bounded: a writer that dies must not hang the boot.
+    let mut tries = 0u32;
+    let rd = loop {
+        match r.read(&mut buf, &mut hh) {
+            Err(vibe_rt::Error::SHOULD_WAIT) => {
+                tries += 1;
+                if tries > 200_000 {
+                    break Err(vibe_rt::Error::SHOULD_WAIT);
+                }
+                continue;
+            }
+            x => break x,
+        }
+    };
+    let mut same = buf.len() == biglen;
+    if same {
+        for (i, &b) in buf.iter().enumerate() {
+            if b != (i % 251) as u8 {
+                same = false;
+                println!("chanprobe: big mismatch at {}", i);
+                break;
+            }
+        }
+    }
+    println!(
+        "chanprobe: big rd={:?} len={} ok={}",
+        rd.err(),
+        buf.len(),
+        same
+    );
+    if let Ok(t) = t {
+        match t.join() {
+            Ok(v) => println!("chanprobe: big writer joined -> {:?}", v.map_err(|e| e)),
+            Err(e) => println!("chanprobe: big writer join {:?}", e),
+        }
+    } else {
+        println!("chanprobe: big writer spawn failed");
+    }
+    println!("chanprobe: done");
+}
+
 fn kprobe() {
     // Bracket each compositor-style syscall group; the panic point names the culprit
     // for the kernel team.
@@ -185,10 +305,26 @@ fn main() -> i32 {
     if vibe_rt::fs::read_to_string("/etc/kprobe").is_ok() {
         kprobe();
     }
+    // nanosleep sanity: the channel retry loops depend on it actually sleeping.
+    {
+        let t0 = vibe_rt::time::Instant::now();
+        vibe_rt::sys::nanosleep(50_000_000);
+        let dt = t0.elapsed().as_millis();
+        println!("tshtest: nanosleep 50ms -> {} ms", dt);
+    }
+    // Pipe size ladder: where does a large stream break?
+    for (name, kb) in [("k8", 8usize), ("k32", 32), ("k100", 100), ("k300", 300)] {
+        let p = alloc::format!("/tmp/f{}", name);
+        let data = alloc::vec![0x61u8; kb * 1024];
+        match vibe_rt::fs::write(&p, &data) {
+            Ok(_) => println!("tshtest: ladder {} ({} KiB) written", name, kb),
+            Err(e) => println!("tshtest: ladder {} write {:?}", name, e),
+        }
+    }
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
-    let cases: [&str; 11] = [
+    let cases: [&str; 15] = [
         "seq 1 5 | tail -2",
         "echo Hello World | tr a-z A-Z | wc -c",
         "ls /bin | head -3",
@@ -200,6 +336,10 @@ fn main() -> i32 {
         // Pipe-integrity probes for the channel fragmentation (records cap at 4094
         // framed bytes kernel-side): large streams must survive pipes byte-exact.
         // /bin/init is a few hundred KiB — many fragments.
+        "cat /tmp/fk8 | wc -c",
+        "cat /tmp/fk32 | wc -c",
+        "cat /tmp/fk100 | wc -c",
+        "cat /tmp/fk300 | wc -c",
         "cat /bin/init | wc -c",
         "wc -c /bin/init",
         "gzip -c /bin/init | zcat | wc -c",
@@ -211,6 +351,7 @@ fn main() -> i32 {
             fails += 1;
         }
     }
+    chanprobe();
     println!("tshtest: done fails={}", fails);
     // The ported vibeOS suite: runs whatever is portable in this environment (no display,
     // no /data, no network beyond loopback — those tests skip or fail individually).

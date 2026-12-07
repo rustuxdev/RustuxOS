@@ -659,6 +659,73 @@ pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> Result<u64> {
     sys(nr::RECVMSG, fd, msg, flags, 0, 0, 0)
 }
 
+
+/// test/diagnostic helper: sendmsg of one bare slice, no control data, DONTWAIT.
+pub fn sendmsg_slice(fd: u64, data: &[u8]) -> Result<u64> {
+    #[repr(C)]
+    struct Iv {
+        base: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    struct Mh {
+        name: u64,
+        namelen: u64,
+        iov: u64,
+        iovlen: u64,
+        control: u64,
+        controllen: u64,
+        flags: u64,
+    }
+    let iv = Iv {
+        base: data.as_ptr() as u64,
+        len: data.len() as u64,
+    };
+    let mh = Mh {
+        name: 0,
+        namelen: 0,
+        iov: &iv as *const Iv as u64,
+        iovlen: 1,
+        control: 0,
+        controllen: 0,
+        flags: 0,
+    };
+    sendmsg(fd, &mh as *const Mh as u64, MSG_DONTWAIT)
+}
+
+/// test/diagnostic helper: recvmsg into one bare slice, no control data, DONTWAIT.
+pub fn recvmsg_slice(fd: u64, buf: &mut [u8]) -> Result<u64> {
+    #[repr(C)]
+    struct Iv {
+        base: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    struct Mh {
+        name: u64,
+        namelen: u64,
+        iov: u64,
+        iovlen: u64,
+        control: u64,
+        controllen: u64,
+        flags: u64,
+    }
+    let iv = Iv {
+        base: buf.as_mut_ptr() as u64,
+        len: buf.len() as u64,
+    };
+    let mh = Mh {
+        name: 0,
+        namelen: 0,
+        iov: &iv as *const Iv as u64,
+        iovlen: 1,
+        control: 0,
+        controllen: 0,
+        flags: 0,
+    };
+    recvmsg(fd, &mh as *const Mh as u64, MSG_DONTWAIT)
+}
+
 pub fn socket(domain: u64, typ: u64, proto: u64) -> Result<u64> {
     sys(nr::SOCKET, domain, typ, proto, 0, 0, 0)
 }

@@ -39,7 +39,15 @@ const DESC_LEN: usize = 4 + 4 + 8 * 3;
 /// pure payload. 2048 keeps two records in flight in the tiny ring. Weakening:
 /// fragmentation is not atomic across concurrent writers to one end (in practice
 /// each end has a single writer — pipes, accepted service sockets).
+// Two different kernel caps shape the wire: plain write/sendto frame one
+// seqpacket record per call capped at UNIX_BUF-2 = 4094 payload bytes, but the
+// kernel's sendmsg path stages the payload in a 1024-byte stack buffer first
+// (EMSGSIZE past it) — so records carrying fds (sendmsg-only) cap at 1024.
+// 2048 rather than the cap itself: the ring is only 4096 total, and a record
+// above half of it cannot fit until the ring drains completely, which
+// serialises writer and reader; smaller records pipeline.
 const RECORD_CAP: usize = 2048;
+const SENDMSG_CAP: usize = 1024;
 
 /// Most bytes a wire message can take.
 const WIRE_MAX: usize = HDR_LEN + DESC_LEN * limits::MSG_HANDLES_MAX + limits::MSG_BYTES_MAX;
@@ -123,6 +131,10 @@ fn wait_readable(h: u32) -> Result<()> {
 }
 
 fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
+    send_with_fds_fl(fd, data, fds, MSG_DONTWAIT)
+}
+
+fn send_with_fds_fl(fd: u64, data: &[u8], fds: &[u64], flags: u64) -> Result<()> {
     let iov = IOVec {
         base: data.as_ptr() as u64,
         len: data.len() as u64,
@@ -158,7 +170,7 @@ fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
             }
         }
     }
-    let r = sys::sendmsg(fd, &mut msg as *mut MsgHdr as u64, MSG_DONTWAIT);
+    let r = sys::sendmsg(fd, &mut msg as *mut MsgHdr as u64, flags);
     match r {
         Ok(_) => Ok(()),
         Err(Error::PEER_CLOSED) => Err(Error::PEER_CLOSED),
@@ -166,8 +178,59 @@ fn send_with_fds(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
     }
 }
 
+/// Sends one byte-only record framed by the kernel's seqpacket write path —
+/// sendto with no destination and MSG_DONTWAIT, which bypasses the sendmsg
+/// staging buffer (1024 bytes) and caps at the ring's 4094 instead.
+fn send_bytes_record(fd: u64, data: &[u8]) -> Result<()> {
+    sys::sendto(fd, data.as_ptr() as u64, data.len() as u64, MSG_DONTWAIT, 0, 0).map(|_| ())
+}
+
+/// Blocking-flavoured variant for mid-message continuations, where SHOULD_WAIT
+/// can no longer surface. Neither blocking primitive is reliable on this
+/// kernel: ppoll writability waits are never re-evaluated (wake_pollers is not
+/// wired into the unix paths) and the native UnixSend block livelocks — so the
+/// wait is timeout-driven: a short sleep, then retry. Worst case a millisecond
+/// of latency per ring roundtrip, no dependence on kernel wakeups at all.
+fn send_bytes_record_blocking(fd: u64, data: &[u8]) -> Result<()> {
+    loop {
+        match sys::sendto(fd, data.as_ptr() as u64, data.len() as u64, MSG_DONTWAIT, 0, 0) {
+            Err(Error::SHOULD_WAIT) => sys::nanosleep(1_000_000),
+            r => return r.map(|_| ()),
+        }
+    }
+}
+
+/// Blocking sendmsg variant — same kernel-wakeup reasoning as
+/// send_bytes_record_blocking: the native UnixSend wait is woken on drain,
+/// a ppoll writability wait never is.
+fn send_with_fds_blocking(fd: u64, data: &[u8], fds: &[u64]) -> Result<()> {
+    loop {
+        match send_with_fds_fl(fd, data, fds, MSG_DONTWAIT) {
+            Err(Error::SHOULD_WAIT) => sys::nanosleep(1_000_000),
+            r => return r,
+        }
+    }
+}
+
 /// Receives one message. Returns (payload_len, fds, truncated_or_bad).
 fn recv_with_fds(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
+    recv_with_fds_fl(fd, buf, MSG_DONTWAIT)
+}
+
+/// Blocking variant for mid-message continuation records, where SHOULD_WAIT
+/// can no longer surface. Same kernel-wakeup reasoning as
+/// send_bytes_record_blocking: native UnixRecvM waits are woken by the peer's
+/// send, ppoll waiters are not re-evaluated on this kernel.
+fn recv_with_fds_blocking(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
+    loop {
+        match recv_with_fds_fl(fd, buf, MSG_DONTWAIT) {
+            Err(Error::SHOULD_WAIT) => sys::nanosleep(1_000_000),
+            r => return r,
+        }
+    }
+}
+
+fn recv_with_fds_fl(fd: u64, buf: &mut [u8], flags: u64) -> Result<(usize, Vec<u64>)> {
     let mut iov = IOVec {
         base: buf.as_mut_ptr() as u64,
         len: buf.len() as u64,
@@ -187,7 +250,7 @@ fn recv_with_fds(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
         flags: 0,
         _pad2: 0,
     };
-    let n = sys::recvmsg(fd, &mut msg as *mut MsgHdr as u64, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)?;
+    let n = sys::recvmsg(fd, &mut msg as *mut MsgHdr as u64, flags | MSG_CMSG_CLOEXEC)?;
     if n == 0 {
         return Err(Error::PEER_CLOSED);
     }
@@ -246,6 +309,19 @@ impl Channel {
     }
 
     pub(crate) fn write_raw(h: u32, data: &[u8], handles: &mut Vec<Handle>) -> Result<()> {
+        Self::write_raw_mode(h, data, handles, false)
+    }
+
+    /// `blocking`: even the first record waits inside the kernel rather than
+    /// surfacing SHOULD_WAIT — for callers that accept blocking semantics
+    /// (`write_blocking`, stream writes), because ppoll writability waits are
+    /// never re-evaluated on this kernel (see send_bytes_record_blocking).
+    pub(crate) fn write_raw_mode(
+        h: u32,
+        data: &[u8],
+        handles: &mut Vec<Handle>,
+        blocking: bool,
+    ) -> Result<()> {
         if data.len() > limits::MSG_BYTES_MAX || handles.len() > limits::MSG_HANDLES_MAX {
             return Err(Error::TOO_BIG);
         }
@@ -278,25 +354,48 @@ impl Channel {
         wire.extend_from_slice(&(handles.len() as u32).to_le_bytes());
         wire.extend_from_slice(&descs);
         wire.extend_from_slice(data);
-        if wire.len() <= RECORD_CAP {
-            send_with_fds(fd, &wire, &fds)?;
+        // The first record carries the fds (so it must go through sendmsg and
+        // fit the kernel's 1024-byte staging when fds ride along); continuation
+        // records carry bytes only and use sendto, capped by the ring framing.
+        let first_cap = if fds.is_empty() { RECORD_CAP } else { SENDMSG_CAP };
+        if wire.len() <= first_cap {
+            if fds.is_empty() {
+                // No handles: sendto avoids the sendmsg staging cap entirely.
+                if blocking {
+                    send_bytes_record_blocking(fd, &wire)?;
+                } else {
+                    send_bytes_record(fd, &wire)?;
+                }
+            } else if blocking {
+                send_with_fds_blocking(fd, &wire, &fds)?;
+            } else {
+                send_with_fds(fd, &wire, &fds)?;
+            }
         } else {
-            // Fragmented send — see RECORD_CAP. The first record carries the fds;
-            // a SHOULD_WAIT there means nothing was committed and propagates, so
-            // the caller's retry restarts cleanly. Mid-message waits are internal:
+            // Fragmented send — see RECORD_CAP. A SHOULD_WAIT on the first
+            // record means nothing was committed and propagates, so the
+            // caller's retry restarts cleanly. Mid-message waits are internal:
             // surfacing SHOULD_WAIT would restart the whole message and corrupt.
-            match send_with_fds(fd, &wire[..RECORD_CAP], &fds) {
+            let first_send = if fds.is_empty() {
+                if blocking {
+                    send_bytes_record_blocking(fd, &wire[..first_cap])
+                } else {
+                    send_bytes_record(fd, &wire[..first_cap])
+                }
+            } else if blocking {
+                send_with_fds_blocking(fd, &wire[..first_cap], &fds)
+            } else {
+                send_with_fds(fd, &wire[..first_cap], &fds)
+            };
+            match first_send {
                 Err(Error::SHOULD_WAIT) => return Err(Error::SHOULD_WAIT),
                 r => r?,
             }
-            let mut done = RECORD_CAP;
+            let mut done = first_cap;
             while done < wire.len() {
                 let end = (done + RECORD_CAP).min(wire.len());
-                match send_with_fds(fd, &wire[done..end], &[]) {
-                    Ok(()) => done = end,
-                    Err(Error::SHOULD_WAIT) => wait_writable(h)?,
-                    Err(e) => return Err(e),
-                }
+                send_bytes_record_blocking(fd, &wire[done..end])?;
+                done = end;
             }
         }
         for h in handles.drain(..) {
@@ -306,17 +405,11 @@ impl Channel {
         Ok(())
     }
 
-    /// Writes, waiting while the peer's queue is full.
+    /// Writes, waiting while the peer's queue is full. Fully blocking end to
+    /// end: kernel-native waits wake on this kernel, ppoll writability waits
+    /// do not (see send_bytes_record_blocking).
     pub fn write_blocking(&self, data: &[u8], handles: &mut Vec<Handle>) -> Result<()> {
-        loop {
-            match self.write(data, handles) {
-                Err(Error::SHOULD_WAIT) => {
-                    self.0
-                        .wait(signals::WRITABLE | signals::PEER_CLOSED, None)?;
-                }
-                r => return r,
-            }
-        }
+        Self::write_raw_mode(self.0.raw(), data, handles, true)
     }
 
     /// Non-blocking read into `buf` (resized to the message) and `handles` (replaced).
@@ -380,19 +473,16 @@ impl Channel {
         buf.clear();
         buf.extend_from_slice(&scratch[desc_end..n]);
         while buf.len() < payload_len {
-            let m = match recv_with_fds(fd, &mut scratch) {
+            // Mid-message: cannot surface SHOULD_WAIT (bytes already consumed)
+            // — the continuation reads block in the kernel (see
+            // recv_with_fds_blocking: ppoll is never re-evaluated on drain).
+            let m = match recv_with_fds_blocking(fd, &mut scratch) {
                 Ok((m, extra)) => {
                     // Continuations carry no handles; close any a hostile peer sent.
                     for f in extra {
                         let _ = sys::fd_close(f);
                     }
                     m
-                }
-                Err(Error::SHOULD_WAIT) => {
-                    // Mid-message: cannot surface SHOULD_WAIT (bytes already consumed)
-                    // — wait for the rest internally.
-                    wait_readable(h)?;
-                    continue;
                 }
                 Err(e) => {
                     buf.clear();

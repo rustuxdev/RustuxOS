@@ -190,12 +190,13 @@ impl Stream {
         loop {
             match self.try_read(buf) {
                 Err(Error::SHOULD_WAIT) => {
-                    let s = self
-                        .h
-                        .wait(signals::READABLE | signals::PEER_CLOSED, None)?;
-                    if s & signals::READABLE == 0 && s & signals::PEER_CLOSED != 0 {
-                        return Ok(0);
-                    }
+                    // This kernel never re-evaluates ppoll waiters when unix
+                    // socket data arrives (wake_pollers is not wired into the
+                    // unix paths), so a READABLE wait here sleeps forever.
+                    // Timeout-driven retry instead — a millisecond of idle
+                    // latency, no dependence on kernel wakeups. try_read maps
+                    // peer close to EOF (Ok(0)) itself.
+                    sys::nanosleep(1_000_000);
                 }
                 r => return r,
             }
@@ -225,18 +226,11 @@ impl Stream {
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         if self.kind == obj::CHANNEL {
             for chunk in data.chunks(vibe_abi::limits::MSG_BYTES_MAX) {
-                loop {
-                    match Channel::write_raw(self.h.raw(), chunk, &mut Vec::new()) {
-                        Err(Error::SHOULD_WAIT) => {
-                            self.h
-                                .wait(signals::WRITABLE | signals::PEER_CLOSED, None)?;
-                        }
-                        r => {
-                            r?;
-                            break;
-                        }
-                    }
-                }
+                // Blocking end to end: this is a write() — blocking is its
+                // contract, and on this kernel only native kernel waits wake
+                // correctly (ppoll writability waits are never re-evaluated,
+                // see channel::send_bytes_record_blocking).
+                Channel::write_raw_mode(self.h.raw(), chunk, &mut Vec::new(), true)?;
             }
             return Ok(());
         }
