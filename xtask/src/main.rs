@@ -73,6 +73,8 @@ fn build() {
     args.push("compositor");
     args.push("-p");
     args.push("tshtest");
+    args.push("-p");
+    args.push("init");
     let st = run_cmd(Command::new("cargo").args(&args).current_dir(root()));
     if !st.success() {
         die("userland build failed");
@@ -169,6 +171,9 @@ fn image() {
     for b in userland_bins() {
         let data = fs::read(target_dir().join(b)).expect("userland binary");
         entries.push((format!("bin/{b}"), data));
+    }
+    if let Ok(m) = std::env::var("RUSTUXOS_UTEST_MODULE") {
+        entries.push(("etc/utest-module".to_string(), m.into_bytes()));
     }
     // The compositor's fonts, same paths as vibeOS (/fonts/*.ttf).
     for f in ["Lato-Regular.ttf", "Lato-Light.ttf", "SourceCodePro-Regular.ttf"] {

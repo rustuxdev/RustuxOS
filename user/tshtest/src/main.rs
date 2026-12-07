@@ -210,9 +210,23 @@ fn main() -> i32 {
     // the post-BKL kernel, and a kernel panic kills the whole VM, so only
     // socket-free modules run, ordered by confidence. Revert to a bare
     // /bin/tests once the kernel lands the fd-table fix.
-    let mods = ["mem::", "crypto::", "text::", "archive::", "fs::", "term::", "basic::", "sched::"];
+    // One module per boot when /etc/utest-module names one (the harness reboots
+    // per module): cross-module state in this kernel is unreliable — a crypto run
+    // after mem:: stalls, mem-only and crypto-only boots both pass clean.
+    const ALL: &[&str] = &["mem::", "crypto::", "text::", "archive::", "fs::", "term::", "basic::", "sched::"];
+    let mut sel: &[&str] = ALL;
+    let mut one: [&str; 1] = [""];
+    if let Ok(m) = vibe_rt::fs::read_to_string("/etc/utest-module") {
+        // one-shot test binary: leaking the selector keeps it 'static, which is fine here
+        let m: &'static str = alloc::string::String::from(m.trim()).leak();
+        if m != "all" && !m.is_empty() {
+            one = [m];
+            sel = &one;
+        }
+    }
+    let mods = sel;
     let mut tfails = 0;
-    for m in mods {
+    for &m in mods {
         // no format! in this no_std binary — fixed-size command buffer
         let mut cmd = [0u8; 32];
         let c = b"/bin/tests ";
