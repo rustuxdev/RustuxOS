@@ -180,9 +180,9 @@ impl Shell {
 
     fn prompt(&self, cwd: &str) -> String {
         if self.term.color {
-            alloc::format!("\x1b[1;32mvibe\x1b[0m:\x1b[1;34m{cwd}\x1b[0m$ ")
+            alloc::format!("\x1b[1;32mrustux\x1b[0m:\x1b[1;34m{cwd}\x1b[0m$ ")
         } else {
-            alloc::format!("vibe:{cwd}$ ")
+            alloc::format!("rustux:{cwd}$ ")
         }
     }
 

@@ -497,28 +497,10 @@ pub fn object_info<T: Copy>(h: u32, topic: u32) -> Result<T> {
                 return Err(Error::INVALID);
             }
             let (size, committed) = match backing {
-                Backing::VmoLocal { ptr, len } => {
-                    // Committed = resident pages, counted with mincore exactly like the
-                    // kernel's frame accounting would report them.
-                    let pages = len / 4096;
-                    let mut committed = 0u64;
-                    if pages > 0 && pages < (1 << 20) {
-                        let mut vec = alloc::vec![0u8; pages];
-                        let r = crate::sys::raw_syscall(
-                            27,
-                            ptr as u64,
-                            len as u64,
-                            vec.as_mut_ptr() as u64,
-                            0,
-                            0,
-                            0,
-                        );
-                        if r == 0 {
-                            committed = vec.iter().filter(|b| *b & 1 != 0).count() as u64 * 4096;
-                        }
-                    }
-                    (len as u64, committed)
-                }
+                // The Rustux kernel maps anonymous memory EAGERLY (no demand paging —
+                // verified in sys_mmap's population loop), so every page of a local VMO is
+                // committed from creation. Lazy-commit accounting is impossible here.
+                Backing::VmoLocal { len, .. } => (len as u64, len as u64),
                 Backing::VmoRemote { len, .. } => (len as u64, len as u64),
                 _ => return Err(Error::WRONG_TYPE),
             };
@@ -768,6 +750,28 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
         }
     }
     if timed_out && satisfied == 0 {
+        // vibeOS fills `observed` even when the wait times out — poll once more with a zero
+        // timeout so the items carry the objects' current signal state.
+        let mut tsz = sys::Timespec { sec: 0, nsec: 0 };
+        for p in 0..total {
+            unsafe { (*(fds[p].as_mut_ptr())).revents = 0 };
+        }
+        let _ = sys::sys_no_retry(
+            sys::nr::PPOLL,
+            fds.as_mut_ptr() as u64,
+            total as u64,
+            &mut tsz as *mut sys::Timespec as u64,
+            0,
+            8,
+            0,
+        );
+        for p in 0..nfds {
+            // SAFETY: entries 0..nfds were initialised above.
+            let pf = unsafe { fds[p].as_ptr().read() };
+            if pf.revents != 0 {
+                items[map[p]].observed |= observed_of(obj_types[p], pf.revents);
+            }
+        }
         return Err(Error::TIMED_OUT);
     }
     if satisfied == 0 {

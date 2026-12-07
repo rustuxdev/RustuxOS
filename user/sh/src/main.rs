@@ -1,4 +1,4 @@
-//! sh: the vibeOS shell.
+//! sh: the RustuxOS shell (ported from vibeOS).
 //!
 //! ```text
 //! sh                     interactive (prompt, line editor, history, Tab completion)

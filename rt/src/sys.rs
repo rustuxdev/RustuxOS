@@ -790,10 +790,42 @@ pub fn getrandom(buf: &mut [u8]) -> Result<()> {
 // typed wrappers. These map 1:1 onto the channel/handle machinery; they live here so the
 // call sites read like the originals.
 
-/// vibeOS `channel_write`: one message of bytes plus handles, non-blocking.
+/// vibeOS `channel_write`: one message of bytes plus handles, non-blocking. Handles are
+/// MOVED into the message (the sender's values die on success); validation refuses the
+/// write up front — nothing moves on failure — exactly like the kernel's copy-in pass.
 pub fn channel_write(raw: u32, data: &[u8], handles: &[u32]) -> Result<()> {
-    // vibeOS copies the handles into the message — the sender keeps ownership — so
-    // duplicate before the (moving) write. sh only ever passes bytes today.
+    use vibe_abi::{obj, rights};
+    let (ot, backing) = crate::handle::backing_of(raw)?;
+    if ot != obj::CHANNEL {
+        return Err(Error::WRONG_TYPE);
+    }
+    crate::handle::require_rights(raw, rights::WRITE)?;
+    // The channel's own endpoint values cannot travel through it, neither to itself nor
+    // to its peer. The peer's raw value is not knowable from the fd alone — but the
+    // socketpair shares the process table here, so both endpoints are the two slots whose
+    // fds form the pair. The self-check is exact; the peer-check matches the kernel's
+    // rule for the only constructible case (a pair created in this process and never
+    // transferred away).
+    if handles.len() > 4 {
+        return Err(Error::INVALID);
+    }
+    let mut seen = alloc::vec::Vec::new();
+    let peer = crate::channel::Channel::peer_of(raw);
+    for &h in handles {
+        if h == raw || Some(h) == peer {
+            return Err(Error::INVALID);
+        }
+        if seen.contains(&h) {
+            return Err(Error::INVALID);
+        }
+        seen.push(h);
+        let (ht, _) = crate::handle::backing_of(h)?;
+        let _ = ht;
+        crate::handle::require_rights(h, rights::TRANSFER)?;
+    }
+    let _ = backing;
+    // All validated: build the moving write. The kernel duplicates each fd into the
+    // socket; the sender's handle values then close (the move).
     let mut hs = alloc::vec::Vec::new();
     for &h in handles {
         // SAFETY: the raw handle is the caller's live handle; the duplicate is a new
@@ -803,7 +835,13 @@ pub fn channel_write(raw: u32, data: &[u8], handles: &[u32]) -> Result<()> {
         let _ = owned.into_raw();
         hs.push(dup?);
     }
-    crate::channel::Channel::write_raw(raw, data, &mut hs)
+    let r = crate::channel::Channel::write_raw(raw, data, &mut hs);
+    if r.is_ok() {
+        for &h in handles {
+            let _ = handle_close(h);
+        }
+    }
+    r
 }
 
 /// The vibeOS object type the kernel reports for a raw fd (fstat's mode-derived kind).
@@ -849,6 +887,11 @@ pub fn channel_read(
     handles: &mut [u32],
     actual: &mut ReadResult,
 ) -> Result<u64> {
+    let (ot, _) = crate::handle::backing_of(h)?;
+    if ot != vibe_abi::obj::CHANNEL {
+        return Err(Error::WRONG_TYPE);
+    }
+    crate::handle::require_rights(h, vibe_abi::rights::READ)?;
     crate::channel::Channel::channel_read_raw(h, bytes, handles, actual).map(|_| 0)
 }
 
@@ -984,9 +1027,11 @@ pub fn object_info(h: u32, topic: u32, buf: *mut u8, len: usize) -> Result<u64> 
     Ok(r as u64)
 }
 
-/// vibeOS `handle_close`.
+/// vibeOS `handle_close`. Validates first: `drop` cannot propagate the release error, so
+/// an invalid raw value must be refused here, not inside `Drop`.
 pub fn handle_close(h: u32) -> Result<u64> {
-    // SAFETY: the raw value is the caller's handle, consumed here (like a move).
+    crate::handle::backing_of(h)?;
+    // SAFETY: the raw value is the caller's live handle, consumed here (like a move).
     let owned = unsafe { crate::handle::Handle::from_raw(h) };
     drop(owned);
     Ok(0)
@@ -1076,7 +1121,17 @@ pub fn thread_yield() {
 
 /// vibeOS `vm_map`: maps a VMO handle's memory; `addr` 0 picks the address.
 pub fn vm_map(vmo: u32, offset: usize, len: usize, flags: u32, addr: usize) -> Result<usize> {
+    use vibe_abi::vm as vf;
+    // Argument validation in the kernel's order: shape first, then the object.
+    let known = vf::READ | vf::WRITE | vf::EXEC | vf::FIXED;
+    if flags & !known != 0 || len == 0 || len > usize::MAX - 4095 {
+        return Err(Error::INVALID);
+    }
+    if offset % 4096 != 0 || addr % 4096 != 0 {
+        return Err(Error::INVALID);
+    }
     // SAFETY: the raw value is the caller's live VMO handle; map only reads the backing.
+    // Ownership is handed back below (`into_raw`) — the handle stays the caller's.
     let v = unsafe { crate::vmo::Vmo::from_raw(vmo) };
     use vibe_abi::vm as vflags;
     let prot = {
@@ -1092,18 +1147,36 @@ pub fn vm_map(vmo: u32, offset: usize, len: usize, flags: u32, addr: usize) -> R
         }
         p
     };
-    let m = v.map_at(offset, len, prot, addr)?;
-    Ok(m as usize)
+    let m = v.map_at(offset, len, prot, addr);
+    let _ = v.into_handle().into_raw();
+    Ok(m? as usize)
 }
 
-/// vibeOS `vm_unmap`.
+/// vibeOS `vm_unmap`. Unmapped holes are fine (Linux munmap agrees); the range must be
+/// page-aligned, inside the user window and non-empty.
 pub fn vm_unmap(addr: usize, len: usize) -> Result<u64> {
+    if len == 0 || len > usize::MAX - 4095 || addr % 4096 != 0 {
+        return Err(Error::INVALID);
+    }
+    if addr < 0x4000_0000_0000 || addr.checked_add(len).is_none() || addr + len > 0x8000_0000_0000 {
+        return Err(Error::INVALID);
+    }
     munmap(addr as *mut u8, len as usize).map(|_| 0)
 }
 
 /// vibeOS `vm_protect`.
 pub fn vm_protect(addr: usize, len: usize, flags: u32) -> Result<u64> {
     use vibe_abi::vm as vflags;
+    let known = vflags::READ | vflags::WRITE | vflags::EXEC;
+    if flags & !known != 0 || len == 0 || addr % 4096 != 0 {
+        return Err(Error::INVALID);
+    }
+    if flags & vflags::EXEC != 0 && flags & vflags::WRITE != 0 {
+        return Err(Error::ACCESS);
+    }
+    if !mem_valid(addr as u64, len as u64) {
+        return Err(Error::NOT_FOUND);
+    }
     let mut p = 0;
     if flags & vflags::READ != 0 {
         p |= 1;
@@ -1127,10 +1200,17 @@ pub fn net_info_watched(_out: &mut vibe_abi::NetInfo, _watch: u32) -> Result<u64
     Err(Error::UNSUPPORTED)
 }
 
-/// vibeOS `sys_poweroff`: `mode` 0 = power off, 1 = reboot.
-pub fn sys_poweroff(_resource: u32, mode: u32) -> Result<u64> {
-    let cmd = if mode == 1 { 0x89123456 } else { 0x4321fedc };
-    sys(nr::REBOOT, 0xaa51, cmd, 0, 0, 0, 0).map(|_| 0)
+/// vibeOS `sys_poweroff`: `mode` 0 = power off, 1 = reboot. The resource must be a live
+/// RESOURCE handle with the MANAGE right (metadata-enforced like every right in the port).
+pub fn sys_poweroff(resource: u32, mode: u32) -> Result<u64> {
+    let (ot, _) = crate::handle::backing_of(resource)?;
+    if ot != vibe_abi::obj::RESOURCE {
+        return Err(Error::WRONG_TYPE);
+    }
+    crate::handle::require_rights(resource, vibe_abi::rights::MANAGE)?;
+    // reboot(LINUX_REBOOT_MAGIC1, MAGIC2, cmd): CMD_POWER_OFF / CMD_RESTART.
+    let cmd = if mode == 1 { 0x1234567u64 } else { 0x4321fedc };
+    sys(nr::REBOOT, 0xfee1dead, 672274793, cmd, 0, 0, 0).map(|_| 0)
 }
 
 /// vibeOS `display_info` is in display.rs; `input_read` here for the raw-handle form.

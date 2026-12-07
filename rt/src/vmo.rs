@@ -128,6 +128,16 @@ impl Vmo {
     /// private copy taken now (a snapshot; commits after it are not visible). The compositor
     /// does not use this: it reads through `read_at` at commit time.
     pub fn map(&self, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
+        // vibeOS memory rules, enforced at the metadata level: anonymous memory is never
+        // executable (W+X doubly so), mapping needs the MAP right, a writable mapping the
+        // WRITE right.
+        if prot & EXEC != 0 {
+            return Err(Error::ACCESS);
+        }
+        crate::handle::require_rights(self.0.raw(), vibe_abi::rights::MAP)?;
+        if prot & WRITE != 0 {
+            crate::handle::require_rights(self.0.raw(), vibe_abi::rights::WRITE)?;
+        }
         match backing_of(self.0.raw())? {
             (obj::VMO, Backing::VmoLocal { ptr, len: vl }) => {
                 let end = offset.checked_add(len).ok_or(Error::OUT_OF_RANGE)?;

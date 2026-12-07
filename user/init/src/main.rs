@@ -114,12 +114,12 @@ struct Devices {
 
 impl Devices {
     /// Adds duplicates of the display and input handles to `cmd`.
-    fn lend<'a>(&self, mut cmd: Command<'a>) -> Command<'a> {
-        for h in [&self.display, &self.input].into_iter().flatten() {
-            if let Ok(d) = h.duplicate(rights::SAME) {
-                cmd = cmd.handle(d);
-            }
-        }
+    fn lend<'a>(&self, cmd: Command<'a>) -> Command<'a> {
+        // PORT(RustuxOS): not lent. The kernel's MAX_FDS=16 makes every inherited fd
+        // cost a staging slot in the child, and the compositor opens /dev/fb0 and
+        // /dev/input/event0 itself when no startup handles arrive (see its main).
+        // The handles stay in `dev` only so session selection knows they exist.
+        let _ = self;
         cmd
     }
 }
@@ -346,9 +346,13 @@ fn main() {
     // and a resource stand-in so the rest of the program reads as upstream.
     let console = vibe_rt::handle::register_fd_as(0, obj::CONSOLE).ok();
     let console_out = vibe_rt::handle::register_fd_as(1, obj::CONSOLE).ok();
+    // Probe the display and input devices: present, they become the handles the
+    // session is lent (the compositor falls back to opening them itself either way).
+    let display = vibe_rt::display::Display::open_fb0().ok().map(|d| d.into_handle());
+    let input = vibe_rt::input::InputQueue::open_event(0).ok().map(|q| q.into_handle());
     let dev = Devices {
-        display: None,
-        input: None,
+        display,
+        input,
         root: vibe_rt::handle::register_fd_as(1, obj::RESOURCE).ok(),
     };
     let root = &dev.root;

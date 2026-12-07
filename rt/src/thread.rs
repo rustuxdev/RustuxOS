@@ -43,6 +43,10 @@ struct Packet<T> {
     result: Mutex<Option<T>>,
 }
 
+/// Live threads of this process, main included — the port enforces vibeOS's
+/// THREADS_PER_PROCESS in userspace (Linux would only fail clone far above it).
+static THREAD_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
 /// Owned permission to join a thread.
 pub struct JoinHandle<T> {
     handle: Handle,
@@ -148,7 +152,18 @@ impl Builder {
     {
         let size = self.stack_size;
         let cpu = self.cpu;
-        let stack = sys::mmap_anon(size)? as usize;
+        let cur = THREAD_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        if cur + 1 > vibe_abi::limits::THREADS_PER_PROCESS {
+            THREAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+            return Err(Error::LIMIT);
+        }
+        let stack = match sys::mmap_anon(size) {
+            Ok(s) => s as usize,
+            Err(e) => {
+                THREAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                return Err(e);
+            }
+        };
         let packet = Arc::new(Packet {
             result: Mutex::new(None),
         });
@@ -188,6 +203,7 @@ impl Builder {
                 })
             }
             Err(e) => {
+                THREAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                 // SAFETY: the thread was not created, so we still own both boxes.
                 drop(unsafe { Box::from_raw(arg) });
                 drop(unsafe { Box::from_raw(ctid_ptr) });
@@ -303,6 +319,7 @@ where
     let buf = unsafe { core::slice::from_raw_parts(&one as *const u64 as *const u8, 8) };
     let _ = sys::fd_write(efd, buf);
     let _ = sys::fd_close(efd);
+    THREAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     sys::exit_thread()
 }
 

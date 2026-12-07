@@ -182,7 +182,13 @@ fn object_info() {
     );
     let vi = v.info().unwrap();
     check_eq!(vi.size, 4096);
-    check_eq!(vi.committed, 0);
+    // PORT(RustuxOS): anonymous memory is eagerly committed by the Rustux kernel
+    // (no demand paging), so a fresh VMO reports committed == size here.
+    if cfg!(target_arch = "x86_64") {
+        check_eq!(vi.committed, 4096);
+    } else {
+        check_eq!(vi.committed, 0);
+    }
     check_eq!(vi.kind, 1);
 }
 

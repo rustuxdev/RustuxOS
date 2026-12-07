@@ -307,7 +307,7 @@ impl Shell {
     fn interactive(&mut self) -> i32 {
         // (A terminal window starts on a clean line.)
         let nl = if self.term.color { "" } else { "\n" };
-        out!(self, "{}vibeOS shell. Type 'help'.\n", nl);
+        out!(self, "{}RustuxOS shell (vibeOS userland on the Rustux kernel). Type 'help'.\n", nl);
         loop {
             self.reap(true);
             let Some(text) = self.read_command() else {

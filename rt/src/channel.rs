@@ -183,11 +183,18 @@ impl Channel {
         fds[1] = raw[1] as u64;
         let a = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: fds[0], aux: 0 })?;
         let b = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: fds[1], aux: 0 })?;
+        record_pair(a.raw(), b.raw());
         Ok((Channel(a), Channel(b)))
     }
 
     pub fn from_handle(h: Handle) -> Self {
         Channel(h)
+    }
+
+    /// The peer endpoint raw value recorded at `create`, if both ends still live in this
+    /// process. Stale entries die with the generation check inside the handle lookup.
+    pub fn peer_of(raw: u32) -> Option<u32> {
+        peer_of_impl(raw)
     }
 
     pub fn into_handle(self) -> Handle {
@@ -441,4 +448,47 @@ impl AsHandle for Channel {
     fn as_handle(&self) -> &Handle {
         &self.0
     }
+}
+
+// ---- endpoint pairing (the channel_write self/peer transfer rule) ----
+
+static PAIR_LOCK: crate::sync::RawMutex = crate::sync::RawMutex::new();
+static mut PAIRS: [(u32, u32); 64] = [(0, 0); 64];
+
+fn record_pair(a: u32, b: u32) {
+    PAIR_LOCK.lock();
+    // SAFETY: single-threaded under the lock; the table is small and append-only,
+    // reusing zeroed or dead slots.
+    unsafe {
+        let tbl = &mut *core::ptr::addr_of_mut!(PAIRS);
+        for e in tbl.iter_mut() {
+            let dead = e.0 == 0
+                || crate::handle::backing_of(e.0).is_err()
+                || crate::handle::backing_of(e.1).is_err();
+            if dead {
+                *e = (a, b);
+                break;
+            }
+        }
+        crate::sync::RawMutex::unlock(&PAIR_LOCK);
+    }
+}
+
+fn peer_of_impl(raw: u32) -> Option<u32> {
+    PAIR_LOCK.lock();
+    // SAFETY: read under the lock.
+    let out = unsafe {
+        let tbl = &*core::ptr::addr_of!(PAIRS);
+        let mut r = None;
+        for &(x, y) in tbl.iter() {
+            if x == raw {
+                r = Some(y);
+            } else if y == raw {
+                r = Some(x);
+            }
+        }
+        crate::sync::RawMutex::unlock(&PAIR_LOCK);
+        r
+    };
+    out
 }
