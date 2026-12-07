@@ -372,6 +372,10 @@ impl Channel {
             // anything else is a corrupt or foreign peer.
             return Err(Error::IO);
         }
+        // The header block must outlive the reassembly: continuation receives
+        // reuse `scratch`, so copy it aside. Bounded: HDR + MSG_HANDLES_MAX descs.
+        let mut hdr = [0u8; HDR_LEN + DESC_LEN * limits::MSG_HANDLES_MAX];
+        hdr[..desc_end].copy_from_slice(&scratch[..desc_end]);
         // Reassemble the payload across continuation records (see RECORD_CAP).
         buf.clear();
         buf.extend_from_slice(&scratch[desc_end..n]);
@@ -400,12 +404,9 @@ impl Channel {
         if buf.len() > payload_len {
             buf.truncate(payload_len);
         }
-        // The parse below expects one contiguous header+descriptor block; copy it
-        // into buf's front exactly as the single-record layout had it. Descriptors
-        // are parsed from the scratch copy of the first record.
-        // Parse descriptors — from the first record, which carries the whole
-        // header block; `buf` is already the reassembled payload.
-        let first = &scratch[..];
+        // Parse descriptors — from the saved header block of the first record;
+        // `buf` is already the reassembled payload.
+        let first = &hdr[..];
         handles.clear();
         let mut fd_idx = 0usize;
         let mut ok = true;
