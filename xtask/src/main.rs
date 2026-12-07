@@ -283,7 +283,7 @@ fn qemu_base(c: &mut Command) {
     c.args([
         "-machine", "q35",
         "-m", "1G",
-        "-smp", "4",
+        "-smp", "1",
         "-cpu", "qemu64,+rdrand,+smep,+umip",
         "-bios", &ovmf,
         "-drive",
