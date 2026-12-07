@@ -87,7 +87,24 @@ at disjoint kernel-picked addresses. The current port points local-VMO
 mappings at the backing store (coherent but no placement) and copies for
 remote VMOs (placement but no coherence) — neither is right.
 
-KERNEL INVESTIGATION DONE (2026-12-07) — the redesign should use sysv shm:
+UPDATE 2 (2026-12-07): sysv shm is UNREACHABLE from 64-bit tasks in the
+current kernel — syscall 117 dispatches to sys_setresuid in the native
+table (syscall.rs:1010); sys_ipc only exists in the i386 compat table
+(syscall.rs:1294). Runtime-proven: "shmget" returns 0 garbage, attaches
+report success but back nothing. The full migration exists on branch
+`shm-redesign-wip` (compiles; resume there). What the kernel effort must
+land for it: wire the DIRECT x86_64 numbers in the native table —
+shmget=29, shmat=30, shmctl=31, shmdt=67 — to sys_shmget/sys_shmat/
+sys_shmctl/sys_shmdt, with shmat returning the full u64 address (the ipc
+multiplex's u32 writeback truncation does not apply to the direct path),
+plus raise MAX_SHM_SEGS/MAX_SHM_VMAS/SHM_MAX_PAGES. Meanwhile
+MAP_SHARED|MAP_ANON mmap is proven working (write/read coherent) but has
+no attach primitive, so it cannot back cross-process VMOs alone.
+
+Original investigation (still accurate about the mechanism, wrong about
+reachability):
+
+
 
 - memfd mmap is COPY-IN at mmap time (private snapshot) — NOT coherent.
   MAP_SHARED file mappings are ENODEV in sys_mmap. Dead end.
