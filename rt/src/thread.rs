@@ -64,13 +64,15 @@ impl<T> JoinHandle<T> {
         // The event says the result is written; the clear-tid futex says the thread is
         // truly gone — only then is unmapping its stack safe.
         // SAFETY: ctid is a valid u32 until we free it below; the kernel zeroes it on exit.
+        // PORT: bounded waits, never an infinite futex block — the post-BKL kernel
+        // racily tears down the whole thread group when the leader is blocked in a
+        // futex wait at the moment a sibling thread exits (pid-1-exit(0) kills).
+        // A short bounded wait re-checks the cell often enough that the join cost
+        // is unchanged in the common case (the ctid is usually already zero when
+        // the eventfd wait returns, so the loop body rarely runs at all).
         unsafe {
             while core::ptr::read_volatile(self.ctid) != 0 {
-                let _ = sys::futex_wait(
-                    self.ctid,
-                    1,
-                    vibe_abi::DEADLINE_INFINITE,
-                );
+                let _ = sys::futex_wait(self.ctid, 1, sys::clock_get() + 2_000_000);
             }
         }
         let r = self.packet.result.lock().take().ok_or(Error::BAD_STATE)?;
