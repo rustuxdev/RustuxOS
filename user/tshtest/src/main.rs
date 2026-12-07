@@ -186,7 +186,7 @@ fn main() -> i32 {
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
-    let cases: [&str; 8] = [
+    let cases: [&str; 11] = [
         "seq 1 5 | tail -2",
         "echo Hello World | tr a-z A-Z | wc -c",
         "ls /bin | head -3",
@@ -195,6 +195,12 @@ fn main() -> i32 {
         "grep -c bin /etc/apps.conf",
         "echo ttmpf > /tmp/tshx && cat /tmp/tshx | tr a-z A-Z",
         "wc -c < /etc/hosts",
+        // Pipe-integrity probes for the channel fragmentation (records cap at 4094
+        // framed bytes kernel-side): large streams must survive pipes byte-exact.
+        // /bin/init is a few hundred KiB — many fragments.
+        "cat /bin/init | wc -c",
+        "wc -c /bin/init",
+        "gzip -c /bin/init | zcat | wc -c",
     ];
     for c in cases {
         let code = run(c, &input, &output);
