@@ -407,24 +407,15 @@ fn spawn_linux(
                     aux2: 0,
                 });
             }
-            Backing::VmoLocal { ptr, len } => {
-                // Memory objects do not survive exec; the child reads the memory of this
-                // (parent) process through process_vm_readv, like the compositor does.
+            Backing::VmoLocal { shmid, len, .. } | Backing::VmoRemote { shmid, len } => {
+                // sysv shm segments survive exec (the child re-attaches by id) — the
+                // record carries the global id, no memory access through the parent.
                 entries.push(crate::start::RecordEntry {
                     fd: 0,
                     obj_type: obj::VMO,
-                    aux0: ptr as u64,
+                    aux0: shmid,
                     aux1: len as u64,
-                    aux2: pid(),
-                });
-            }
-            Backing::VmoRemote { pid: rp, addr, len } => {
-                entries.push(crate::start::RecordEntry {
-                    fd: 0,
-                    obj_type: obj::VMO,
-                    aux0: addr,
-                    aux1: len,
-                    aux2: rp,
+                    aux2: 0,
                 });
             }
             Backing::Free => return Err(Error::BAD_HANDLE),

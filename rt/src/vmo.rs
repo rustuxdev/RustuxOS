@@ -21,6 +21,37 @@ pub struct Vmo(Handle);
 /// `Vmo::map` protection flags.
 pub use vibe_abi::vm::{EXEC, READ, WRITE};
 
+/// The kernel's SHM_MAX_PAGES=512 caps one segment at 2 MiB — the parallel kernel
+/// effort is expected to raise it (window buffers need ~4 MiB).
+const SHM_MAX_BYTES: usize = 512 * 4096;
+
+/// Self-placed attachments: the ipc-multiplex shmat return path truncates kernel-picked
+/// addresses to 32 bits, so placements are chosen here. The cursor strides upward with
+/// a guard page per mapping; occupied candidates (foreign mappings) just cost a retry.
+static SHM_CURSOR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x5000_0000_0000);
+
+fn shm_attach(shmid: u64, _unused: u64, rdonly: bool) -> Result<*mut u8> {
+    use core::sync::atomic::Ordering;
+    const STRIDE: u64 = 0x800_000; // 8 MiB — one max segment plus guard, page-aligned
+    const LO: u64 = 0x5000_0000_0000;
+    const HI: u64 = 0x7f00_0000_0000;
+    let flags = if rdonly { sys::shm::SHM_RDONLY } else { 0 };
+    for _ in 0..64 {
+        let cand = SHM_CURSOR.fetch_add(STRIDE, Ordering::Relaxed);
+        if cand < LO || cand + STRIDE >= HI {
+            // Wrap once; races that lose the store just retry with a stale candidate.
+            SHM_CURSOR.store(LO, Ordering::Relaxed);
+            continue;
+        }
+        match sys::shm::at(shmid, cand, flags) {
+            Ok(()) => return Ok(cand as *mut u8),
+            Err(Error::INVALID) | Err(Error::ALREADY_EXISTS) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::NO_MEMORY)
+}
+
 impl Vmo {
     /// Anonymous zero-filled memory of `size` bytes (rounded up to pages).
     pub fn create(size: usize) -> Result<Vmo> {
@@ -28,13 +59,25 @@ impl Vmo {
             return Err(Error::INVALID);
         }
         let len = size.next_multiple_of(4096);
-        let p = sys::mmap_anon(len)?;
+        if len > SHM_MAX_BYTES {
+            return Err(Error::INVALID);
+        }
+        let shmid = sys::shm::get(len as u64)?;
+        // The creator keeps one attachment (fast read/write path + the reference that
+        // lets the RMID-marked segment outlive any single process).
+        let ptr = match shm_attach(shmid, 0, false) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = sys::shm::rmid(shmid);
+                return Err(e);
+            }
+        };
+        // Linux idiom: mark for removal now — the segment dies with the last detach,
+        // however the processes holding it exit. New attaches by id still work.
+        let _ = sys::shm::rmid(shmid);
         let h = crate::handle::register(
             obj::VMO,
-            Backing::VmoLocal {
-                ptr: p as usize,
-                len,
-            },
+            Backing::VmoLocal { shmid, ptr: ptr as usize, len },
         )?;
         Ok(Vmo(h))
     }
@@ -57,12 +100,12 @@ impl Vmo {
 
     /// Memory descriptor of a local VMO for a channel transfer or a snapshot read:
     /// (pid, addr, len).
+    /// The wire triple for channel/spawn transfer: (shmid, len, 0) — shm ids are
+    /// global, so a VMO crosses processes as a plain integer, no fd passing needed.
     pub(crate) fn descriptor(&self) -> Result<(u64, u64, u64)> {
         match backing_of(self.0.raw())? {
-            (obj::VMO, Backing::VmoLocal { ptr, len }) => {
-                Ok((crate::start::pid(), ptr as u64, len as u64))
-            }
-            (obj::VMO, Backing::VmoRemote { pid, addr, len }) => Ok((pid, addr, len)),
+            (obj::VMO, Backing::VmoLocal { shmid, len, .. }) => Ok((shmid, len as u64, 0)),
+            (obj::VMO, Backing::VmoRemote { shmid, len }) => Ok((shmid, len as u64, 0)),
             _ => Err(Error::WRONG_TYPE),
         }
     }
@@ -71,7 +114,7 @@ impl Vmo {
     /// compositor's pixel path for client surfaces.
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         match backing_of(self.0.raw())? {
-            (obj::VMO, Backing::VmoLocal { ptr, len }) => {
+            (obj::VMO, Backing::VmoLocal { ptr, len, .. }) => {
                 let end = offset.checked_add(dst.len()).ok_or(Error::OUT_OF_RANGE)?;
                 if end > len {
                     return Err(Error::OUT_OF_RANGE);
@@ -86,47 +129,30 @@ impl Vmo {
                 }
                 Ok(())
             }
-            (obj::VMO, Backing::VmoRemote { pid, addr, len }) => {
-                if offset as u64 + dst.len() as u64 > len {
+            (obj::VMO, Backing::VmoRemote { shmid, len }) => {
+                let end = offset.checked_add(dst.len()).ok_or(Error::OUT_OF_RANGE)?;
+                if end > len {
                     return Err(Error::OUT_OF_RANGE);
                 }
-                // process_vm_readv iovecs
-                #[repr(C)]
-                struct IOVec {
-                    base: u64,
-                    len: u64,
+                // Attach-copy-detach: coherent by construction, costs a shm VMA slot
+                // only for the duration of the read.
+                let base = shm_attach(shmid, 0, true)?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (base as usize + offset) as *const u8,
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
                 }
-                let local = IOVec {
-                    base: dst.as_mut_ptr() as u64,
-                    len: dst.len() as u64,
-                };
-                let remote = IOVec {
-                    base: addr + offset as u64,
-                    len: dst.len() as u64,
-                };
-                let n = sys::process_vm_readv(
-                    pid,
-                    &local as *const IOVec as u64,
-                    1,
-                    &remote as *const IOVec as u64,
-                    1,
-                )?;
-                if n as usize != dst.len() {
-                    return Err(Error::IO);
-                }
+                let _ = sys::shm::dt(base as u64);
                 Ok(())
             }
             _ => Err(Error::WRONG_TYPE),
         }
     }
 
-    /// Maps `len` bytes from `offset` with `prot` (`READ | WRITE | EXEC`, never W and X).
-    ///
-    /// A local VMO is already memory of this process, so the mapping is a borrow of its
-    /// pages (dropping it unmaps nothing). A remote VMO cannot be mapped — Linux shared
-    /// memory cannot attach another process's anonymous memory — so the mapping is a fresh
-    /// private copy taken now (a snapshot; commits after it are not visible). The compositor
-    /// does not use this: it reads through `read_at` at commit time.
+    /// Reads `dst.len()` bytes at `offset` of this VMO, wherever it lives. This is the
+    /// compositor's pixel path for client surfaces.
     pub fn map(&self, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
         // vibeOS memory rules, enforced at the metadata level: anonymous memory is never
         // executable (W+X doubly so), mapping needs the MAP right, a writable mapping the
@@ -138,39 +164,24 @@ impl Vmo {
         if prot & WRITE != 0 {
             crate::handle::require_rights(self.0.raw(), vibe_abi::rights::WRITE)?;
         }
-        match backing_of(self.0.raw())? {
-            (obj::VMO, Backing::VmoLocal { ptr, len: vl }) => {
-                let end = offset.checked_add(len).ok_or(Error::OUT_OF_RANGE)?;
-                if end > vl {
-                    return Err(Error::OUT_OF_RANGE);
-                }
-                if prot & WRITE != 0 {
-                    // writable is fine — it's our own memory either way
-                }
-                Ok(Mapping {
-                    addr: ptr + offset,
-                    len: len.next_multiple_of(vm::PAGE_SIZE).min(vl - offset),
-                    owned: false,
-                })
-            }
-            (obj::VMO, Backing::VmoRemote { .. }) => {
-                let plen = len.next_multiple_of(vm::PAGE_SIZE);
-                let p = sys::mmap_anon(plen)?;
-                let slice = core::ptr::slice_from_raw_parts_mut(p, plen);
-                // SAFETY: fresh mapping of plen bytes.
-                let dst = unsafe { &mut *slice };
-                if let Err(e) = self.read_at(offset, &mut dst[..len.min(plen)]) {
-                    let _ = sys::munmap(p, plen);
-                    return Err(e);
-                }
-                Ok(Mapping {
-                    addr: p as usize,
-                    len: plen,
-                    owned: true,
-                })
-            }
-            _ => Err(Error::WRONG_TYPE),
+        let (shmid, vl) = match backing_of(self.0.raw())? {
+            (obj::VMO, Backing::VmoLocal { shmid, len, .. }) => (shmid, len),
+            (obj::VMO, Backing::VmoRemote { shmid, len }) => (shmid, len),
+            _ => return Err(Error::WRONG_TYPE),
+        };
+        let end = offset.checked_add(len).ok_or(Error::OUT_OF_RANGE)?;
+        if end > vl {
+            return Err(Error::OUT_OF_RANGE);
         }
+        // Every mapping is a fresh sysv-shm attachment of the whole segment: coherent
+        // with every other mapping everywhere, placed disjointly by the cursor.
+        let rdonly = prot & WRITE == 0;
+        let base = shm_attach(shmid, 0, rdonly)?;
+        Ok(Mapping {
+            base: base as usize,
+            addr: base as usize + offset,
+            len,
+        })
     }
 
     /// Maps at exactly `addr` (must be free). Validated the vibeOS way (alignment, user
@@ -181,7 +192,8 @@ impl Vmo {
     /// reach the VMO. The Rustux kernel cannot alias private anonymous memory at two
     /// addresses; real programs use `map` (window buffers never need fixed placement).
     pub fn map_fixed(&self, addr: usize, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
-        // The Rustux kernel's user VA window — the mmap validation in sys_mmap.
+        // The Rustux kernel's user VA window — validated in sys_shmat too, but the
+        // vibeOS ABI wants INVALID before any object check.
         const LO: usize = 0x4000_0000_0000;
         const HI: usize = 0x8000_0000_0000;
         if len == 0
@@ -199,29 +211,33 @@ impl Vmo {
         if prot & WRITE != 0 {
             crate::handle::require_rights(self.0.raw(), vibe_abi::rights::WRITE)?;
         }
-        backing_of(self.0.raw()).and_then(|(t, _)| if t == obj::VMO { Ok(()) } else { Err(Error::WRONG_TYPE) })?;
-        // Overlap probe: any already-mapped page in the range is ALREADY_EXISTS.
-        let plen = len.next_multiple_of(vm::PAGE_SIZE);
-        let mut a = addr;
-        while a < addr + plen {
+        let (shmid, vl) = match backing_of(self.0.raw())? {
+            (obj::VMO, Backing::VmoLocal { shmid, len, .. }) => (shmid, len),
+            (obj::VMO, Backing::VmoRemote { shmid, len }) => (shmid, len),
+            _ => return Err(Error::WRONG_TYPE),
+        };
+        let end = offset.checked_add(len).ok_or(Error::OUT_OF_RANGE)?;
+        if end > vl {
+            return Err(Error::OUT_OF_RANGE);
+        }
+        // The attachment covers the whole segment from `addr` — overlap probing must
+        // span the full attach, not just the requested window.
+        let seg_len = vl;
+        let base_addr = addr.checked_sub(offset).ok_or(Error::INVALID)?;
+        if base_addr & 4095 != 0 || base_addr < LO || base_addr.checked_add(seg_len).is_none_or(|e| e > HI) {
+            return Err(Error::INVALID);
+        }
+        let mut a = base_addr;
+        while a < base_addr + seg_len {
             if crate::sys::page_present(a) {
                 return Err(Error::ALREADY_EXISTS);
             }
             a += 4096;
         }
-        // Fresh fixed anonymous mapping, initialised with the VMO's contents.
-        let mut pf = 0u64;
-        if prot & READ != 0 { pf |= sys::PROT_READ; }
-        if prot & WRITE != 0 { pf |= 2; } // PROT_WRITE
-        let p = sys::mmap_fixed_anon(addr, plen, pf)?;
-        let slice = core::ptr::slice_from_raw_parts_mut(p, plen);
-        // SAFETY: fresh mapping of plen bytes at addr.
-        let dst = unsafe { &mut *slice };
-        if let Err(e) = self.read_at(offset, &mut dst[..len.min(plen)]) {
-            let _ = sys::munmap(p, plen);
-            return Err(e);
-        }
-        Ok(Mapping { addr: p as usize, len: plen, owned: true })
+        let rdonly = prot & WRITE == 0;
+        sys::shm::at(shmid, base_addr as u64, if rdonly { sys::shm::SHM_RDONLY } else { 0 })
+            .map_err(|e| if e == Error::INVALID { Error::ALREADY_EXISTS } else { e })?;
+        Ok(Mapping { base: base_addr, addr, len })
     }
 
     /// Takes ownership of a raw VMO handle (the raw-syscall surface's shape).
@@ -250,9 +266,11 @@ impl AsHandle for Vmo {
 /// A mapped range; unmapped on drop if it is an owned copy.
 #[derive(Debug)]
 pub struct Mapping {
+    /// The attachment base (the whole segment is always attached); `addr` is the
+    /// requested window inside it.
+    base: usize,
     addr: usize,
     len: usize,
-    owned: bool,
 }
 
 impl Mapping {
@@ -293,9 +311,6 @@ impl Mapping {
     }
 
     pub fn protect(&self, prot: u32) -> Result<()> {
-        if !self.owned {
-            return Err(Error::UNSUPPORTED);
-        }
         let mut p = 0u64;
         if prot & READ != 0 {
             p |= sys::PROT_READ;
@@ -319,8 +334,6 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        if self.owned {
-            let _ = sys::munmap(self.addr as *mut u8, self.len);
-        }
+        let _ = sys::shm::dt(self.base as u64);
     }
 }

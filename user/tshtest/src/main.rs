@@ -39,6 +39,59 @@ fn run(cmd: &str, input: &vibe_rt::Handle, output: &vibe_rt::Handle) -> i32 {
 }
 
 fn kprobe() {
+    // Control probe: plain MAP_SHARED|MAP_ANON mmap (shm_mmap path, no sysv ipc).
+    println!("kprobe: mmap shared-anon");
+    let mp = vibe_rt::sys::mmap(
+        0,
+        4 * 4096,
+        vibe_rt::sys::PROT_READ | vibe_rt::sys::PROT_WRITE,
+        0x01 | 0x20, // MAP_SHARED | MAP_ANONYMOUS
+        -1i64 as u64,
+        0,
+    );
+    match mp {
+        Err(e) => println!("kprobe: shared-anon FAILED {:?}", e),
+        Ok(a) => {
+            unsafe {
+                let p = a as *mut u8;
+                p.add(4096 + 10).write_volatile(0xcd);
+                println!("kprobe: shared-anon write/read ok {:#x}", (a as *const u8).add(4096 + 10).read_volatile());
+            }
+        }
+    }
+    // sysv-shm probes: raw behavior of the ipc multiplex.
+    for i in 0..3 {
+        let r = vibe_rt::sys::shm::get(4096);
+        println!("kprobe: shmget#{} -> {:?}", i, r);
+    }
+    let bad = vibe_rt::sys::shm::at(0xdeadbeef, 0x5000_0000_0000, 0);
+    println!("kprobe: shmat bad-id -> {:?}", bad);
+    // sysv-shm probe: the VMO backing path, step by step.
+    println!("kprobe: shmget");
+    match vibe_rt::sys::shm::get(4 * 4096) {
+        Err(e) => println!("kprobe: shmget FAILED {:?}", e),
+        Ok(id) => {
+            println!("kprobe: shmget id={:#x}", id);
+            let addr = 0x5000_0000_0000u64;
+            match vibe_rt::sys::shm::at(id, addr, 0) {
+                Err(e) => println!("kprobe: shmat FAILED {:?}", e),
+                Ok(()) => {
+                    println!("kprobe: shmat ok, writing");
+                    unsafe {
+                        let p = addr as *mut u8;
+                        for i in 0..4 * 4096usize {
+                            p.add(i).write_volatile(0xab);
+                        }
+                        println!("kprobe: writes ok, readback {:#x}", (addr as *const u8).add(4096 + 10).read_volatile());
+                    }
+                    let _ = vibe_rt::sys::shm::dt(addr);
+                    println!("kprobe: shmdt done");
+                }
+            }
+            let _ = vibe_rt::sys::shm::rmid(id);
+            println!("kprobe: rmid done");
+        }
+    }
     // Bracket each compositor-style syscall group; the panic point names the culprit
     // for the kernel team.
     println!("kprobe: fb0 open");

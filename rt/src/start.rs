@@ -301,9 +301,8 @@ fn read_startup_record() {
             unsafe { core::ptr::read(ebuf[i * esz..].as_ptr() as *const RecordEntry) };
         let backing = if e.obj_type == obj::VMO {
             crate::handle::Backing::VmoRemote {
-                pid: e.aux2,
-                addr: e.aux0,
-                len: e.aux1,
+                shmid: e.aux0,
+                len: e.aux1 as usize,
             }
         } else {
             crate::handle::Backing::Fd {

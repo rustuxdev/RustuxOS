@@ -29,6 +29,7 @@ pub(crate) mod nr {
     pub const SCHED_YIELD: u64 = 24;
     pub const NANOSLEEP: u64 = 35;
     pub const GETPID: u64 = 39;
+    pub const IPC: u64 = 117;
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
     pub const SENDTO: u64 = 44;
@@ -433,6 +434,56 @@ pub fn mmap_anon(len: usize) -> Result<*mut u8> {
         0,
     )?;
     Ok(a as *mut u8)
+}
+
+/// sysv shm through the sys_ipc multiplex (the direct x86_64 numbers are not wired
+/// in the Rustux kernel). Ids are global with a generation in bits 16+ — they pass
+/// between processes as plain integers, no fd table entries needed.
+pub mod shm {
+    use super::{sys, nr};
+    use crate::error::Result;
+
+    pub const IPC_RMID: u64 = 0;
+    const IPC_CREAT: u64 = 0o1000;
+    pub const SHM_RDONLY: u64 = 0o10000;
+    pub const SHM_REMAP: u64 = 0o40000;
+    const OP_SHMAT: u64 = 21;
+    const OP_SHMDT: u64 = 22;
+    const OP_SHMGET: u64 = 23;
+    const OP_SHMCTL: u64 = 24;
+
+    /// shmget(IPC_PRIVATE, size, IPC_CREAT|0o600) — always mints a new segment.
+    pub fn get(size: u64) -> Result<u64> {
+        sys(nr::IPC, OP_SHMGET, 0, size, IPC_CREAT | 0o600, 0, 0)
+    }
+
+    /// shmat(id, addr, flags) at an EXPLICIT address — the kernel-picked return path
+    /// of the ipc multiplex truncates the address to 32 bits, so callers always place
+    /// attachments themselves (probe-free placement is the caller's job). On success
+    /// the mapping is exactly at `addr`.
+    pub fn at(id: u64, addr: u64, flags: u64) -> Result<()> {
+        // a4 is the legacy return-value pointer of the multiplex — must be writable
+        // or the attach happens but the call reports EFAULT.
+        let mut scratch = 0u32;
+        sys(
+            nr::IPC,
+            OP_SHMAT,
+            id,
+            flags,
+            &mut scratch as *mut u32 as u64,
+            addr,
+            0,
+        )
+        .map(|_| ())
+    }
+
+    pub fn dt(addr: u64) -> Result<()> {
+        sys(nr::IPC, OP_SHMDT, 0, 0, 0, addr, 0).map(|_| ())
+    }
+
+    pub fn rmid(id: u64) -> Result<()> {
+        sys(nr::IPC, OP_SHMCTL, id, IPC_RMID, 0, 0, 0).map(|_| ())
+    }
 }
 
 pub fn mmap_fixed_anon(addr: usize, len: usize, prot: u64) -> Result<*mut u8> {

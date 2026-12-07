@@ -223,10 +223,8 @@ impl Channel {
                     fds.push(hfd);
                     (KIND_FD, aux, 0, 0)
                 }
-                Backing::VmoLocal { ptr, len } => {
-                    (KIND_VMO, ptr as u64, len as u64, crate::start::pid())
-                }
-                Backing::VmoRemote { pid, addr, len } => (KIND_VMO, addr, len, pid),
+                Backing::VmoLocal { shmid, len, .. } => (KIND_VMO, shmid, len as u64, 0u64),
+                Backing::VmoRemote { shmid, len } => (KIND_VMO, shmid, len as u64, 0u64),
                 Backing::Free => return Err(Error::BAD_HANDLE),
             };
             descs.extend_from_slice(&kind.to_le_bytes());
@@ -325,7 +323,6 @@ impl Channel {
         handles.clear();
         let mut fd_idx = 0usize;
         let mut ok = true;
-        let mut need_peer_check = false;
         for i in 0..nh {
             let base = HDR_LEN + i * DESC_LEN;
             let kind = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
@@ -344,15 +341,14 @@ impl Channel {
                     Backing::Fd { fd: f, aux: a0 }
                 }
                 KIND_VMO => {
-                    // The descriptor's pid/addr/len are fully sender-controlled; the pid
-                    // must be the peer's own, checked against the kernel's credentials
-                    // below — otherwise the peer could name a third process whose memory
-                    // this process can read, a confused-deputy disclosure.
-                    need_peer_check = true;
+                    // sysv shm ids are global integers: receiving one grants exactly the
+                    // memory the sender named, coherently. NOTE (port weakening): the
+                    // kernel does not gate shmat on ownership, so ids are bearer
+                    // capabilities — a process that can guess one can attach it. Same
+                    // class as Linux's sysv shm, flagged for the kernel effort.
                     Backing::VmoRemote {
-                        pid: a2,
-                        addr: a0,
-                        len: a1,
+                        shmid: a0,
+                        len: a1 as usize,
                     }
                 }
                 _ => {
@@ -373,21 +369,7 @@ impl Channel {
         for &f in fds.iter().skip(fd_idx) {
             let _ = sys::fd_close(f);
         }
-        if ok && need_peer_check {
-            match peer_pid(fd) {
-                Ok(pp) => {
-                    for h in handles.iter() {
-                        if let Ok((_, Backing::VmoRemote { pid, .. })) = backing_of(h.raw()) {
-                            if pid != pp {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(_) => ok = false,
-            }
-        }
+
         if !ok {
             handles.clear();
             buf.clear();

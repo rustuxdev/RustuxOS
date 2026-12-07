@@ -26,11 +26,14 @@ pub(crate) enum Backing {
     Free,
     /// A file descriptor. `aux` carries the pid for process handles (the fd is a pidfd).
     Fd { fd: u64, aux: u64 },
-    /// Anonymous memory owned by this process (a VMO). Unmapped when the handle closes.
-    VmoLocal { ptr: usize, len: usize },
-    /// Memory owned by another process (a VMO received over a channel): read through
-    /// `process_vm_readv`.
-    VmoRemote { pid: u64, addr: u64, len: u64 },
+    /// A sysv shm segment this process created (a VMO): the frames are shared memory,
+    /// so every mapping of it — here or in another process — is coherent. `ptr` is the
+    /// creator's own attachment (keeps one ref alive; detached when the handle closes).
+    /// The segment is IPC_RMID-marked at creation, so it dies with the last detach.
+    VmoLocal { shmid: u64, ptr: usize, len: usize },
+    /// A sysv shm segment descriptor received over a channel or in a startup record:
+    /// attached lazily on first use — no fd, no process_vm_readv, fully coherent.
+    VmoRemote { shmid: u64, len: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -156,24 +159,13 @@ impl Handle {
                 let nfd = sys::sys(sys::nr::FCNTL, fd, sys::fcntl::F_DUPFD_CLOEXEC, 3, 0, 0, 0)?;
                 register_meta(obj_type, Backing::Fd { fd: nfd, aux }, grant, koid)
             }
-            Backing::VmoRemote { pid, addr, len } => {
-                register_meta(obj_type, Backing::VmoRemote { pid, addr, len }, grant, koid)
+            Backing::VmoRemote { shmid, len } => {
+                register_meta(obj_type, Backing::VmoRemote { shmid, len }, grant, koid)
             }
-            Backing::VmoLocal { ptr, len } => {
-                // A duplicate of a local VMO is a non-owning descriptor of the same memory
-                // (the original handle owns the mapping; dropping it unmaps). This matches
-                // how the compositor will see it after a channel transfer, and carries the
-                // shared-memory lifetime caveat documented in vmo.rs.
-                register_meta(
-                    obj_type,
-                    Backing::VmoRemote {
-                        pid: crate::start::pid(),
-                        addr: ptr as u64,
-                        len: len as u64,
-                    },
-                    grant,
-                    koid,
-                )
+            Backing::VmoLocal { shmid, len, .. } => {
+                // A duplicate is a non-owning descriptor of the same segment — no new
+                // attachment (they cost MAX_SHM_VMAS slots); duplicates attach lazily.
+                register_meta(obj_type, Backing::VmoRemote { shmid, len }, grant, koid)
             }
             Backing::Free => Err(Error::BAD_HANDLE),
         }
@@ -388,8 +380,12 @@ fn close_backing(backing: Backing) {
         Backing::Fd { fd, .. } => {
             let _ = sys::fd_close(fd);
         }
-        Backing::VmoLocal { ptr, len } => {
-            let _ = sys::munmap(ptr as *mut u8, len);
+        Backing::VmoLocal { ptr, .. } => {
+            // The segment is RMID-marked at creation: detaching the creator's reference
+            // is all the cleanup there is. Mappings detach themselves.
+            if ptr != 0 {
+                let _ = sys::shm::dt(ptr as u64);
+            }
         }
         _ => {}
     }
