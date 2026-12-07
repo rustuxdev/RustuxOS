@@ -181,7 +181,13 @@ fn map_args() {
 
 fn fixed_mapping() {
     let v = Vmo::create(3 * 4096).unwrap();
-    let addr = 0x3000_0000_0000;
+    // PORT(RustuxOS): the fixed base must lie in the Rustux kernel's user VA window
+    // (0x4000_0000_0000..0x8000_0000_0000); the aarch64 original maps lower.
+    let addr = if cfg!(target_arch = "x86_64") {
+        0x6000_0000_0000
+    } else {
+        0x3000_0000_0000
+    };
     let m = v
         .map_fixed(addr, 0, 3 * 4096, vmo::READ | vmo::WRITE)
         .unwrap();

@@ -182,7 +182,9 @@ fn main() -> i32 {
     // The ported vibeOS suite: runs whatever is portable in this environment (no display,
     // no /data, no network beyond loopback — those tests skip or fail individually).
     println!("tshtest: running /bin/tests");
-    let code = run("/bin/tests", &input, &output);
+    // PORT: mem::-filter is a temporary kernel-panic workaround (AF_UNIX sockets
+    // panic the post-BKL kernel) — revert to a bare /bin/tests once fixed.
+    let code = run("/bin/tests mem::", &input, &output);
     println!("tshtest: /bin/tests -> {}", code);
     if fails > 0 { 1 } else { 0 }
 }

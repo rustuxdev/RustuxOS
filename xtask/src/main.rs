@@ -146,7 +146,7 @@ fn image() {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     // pid 1: the compositor for now (there is no init port yet); hello stays a /bin test.
     // `--test-init` boots the serial-console shell-pipeline test instead (no GUI).
-    let test_init = std::env::args().any(|a| a == "--test-init");
+    let test_init = std::env::args().any(|a| a == "--test-init") || std::env::var("RUSTUXOS_TEST_INIT").is_ok();
     let init_name = if test_init { "tshtest" } else { "init" };
     let init_prog = fs::read(target_dir().join(init_name)).expect("init binary");
     entries.push(("init".to_string(), init_prog));
@@ -305,7 +305,7 @@ fn qemu_base(c: &mut Command) {
         "-device", "virtio-keyboard-pci",
         "-device", "virtio-tablet-pci",
         "-snapshot",
-        "-serial", "stdio",
+        "-serial", &env::var("RUSTUXOS_SERIAL").unwrap_or_else(|_| "stdio".into()),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-no-reboot",
     ]);
@@ -319,6 +319,16 @@ fn qemu(args: &[&str]) -> ExitStatus {
 }
 
 fn run() {
+    image();
+    qemu(&["-display", "none"]);
+}
+
+/// Boots the test-init image (serial shell pipeline tests + /bin/tests), headless,
+/// serial captured to /tmp/qemu-tests.log for the utest iteration loop.
+fn run_tests() {
+    // image() reads the flag from args; here it is implicit.
+    // SAFETY: single-threaded host tool, set before any thread spawns.
+    unsafe { std::env::set_var("RUSTUXOS_TEST_INIT", "1") };
     image();
     qemu(&["-display", "none"]);
 }
@@ -349,6 +359,7 @@ fn main() {
         Some("build") => build(),
         Some("image") => image(),
         Some("run") => run(),
+        Some("run-tests") => run_tests(),
         Some("test") => test_boot(),
         _ => {
             eprintln!("usage: cargo xtask [build|image|run|test]");

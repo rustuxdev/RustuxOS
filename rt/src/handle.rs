@@ -574,6 +574,10 @@ fn poll_events_for(obj_type: u32, sigs: u32) -> u16 {
     ev
 }
 
+/// vibeOS `observed` reports every asserted signal, not just the requested ones — the
+/// one-shot fill polls the full set (only ever used with a zero timeout, so the
+/// level-triggered POLLOUT can't busy-loop a blocking wait).
+
 fn observed_of(obj_type: u32, revents: u16) -> u32 {
     let mut out = 0;
     if revents & POLLNVAL != 0 {
@@ -754,7 +758,12 @@ pub fn wait_many(items: &mut [WaitItem], deadline: Option<Instant>) -> Result<us
         // timeout so the items carry the objects' current signal state.
         let mut tsz = sys::Timespec { sec: 0, nsec: 0 };
         for p in 0..total {
-            unsafe { (*(fds[p].as_mut_ptr())).revents = 0 };
+            unsafe {
+                (*(fds[p].as_mut_ptr())).revents = 0;
+                if p < nfds {
+                    (*(fds[p].as_mut_ptr())).events = POLLIN | POLLOUT | POLLHUP;
+                }
+            };
         }
         let _ = sys::sys_no_retry(
             sys::nr::PPOLL,

@@ -435,6 +435,25 @@ pub fn mmap_anon(len: usize) -> Result<*mut u8> {
     Ok(a as *mut u8)
 }
 
+pub fn mmap_fixed_anon(addr: usize, len: usize, prot: u64) -> Result<*mut u8> {
+    let a = mmap(
+        addr as u64,
+        len as u64,
+        prot,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        -1i64 as u64,
+        0,
+    )?;
+    Ok(a as *mut u8)
+}
+
+/// One-page presence probe (mincore): true when `addr` lies inside a committed VMA.
+pub fn page_present(addr: usize) -> bool {
+    let base = (addr as u64) & !0xfff;
+    let mut vec = [0u8; 1];
+    raw_syscall(27, base, 4096, vec.as_mut_ptr() as u64, 0, 0, 0) == 0
+}
+
 pub fn munmap(addr: *mut u8, len: usize) -> Result<()> {
     sys(nr::MUNMAP, ptr_mut(addr), len as u64, 0, 0, 0, 0).map(|_| ())
 }
@@ -1301,6 +1320,14 @@ pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
                 Err(Error::FAULT)
             } else {
                 object_wait_many(a[0] as *mut vibe_abi::WaitItem, count, a[2])
+            }
+        }
+        v::VMO_CREATE => {
+            // a[1] is a flags/options word in the ABI — nonzero is invalid.
+            if a[0] == 0 || a[0] > vibe_abi::limits::VMO_MAX as u64 || a[1] != 0 {
+                Err(Error::INVALID)
+            } else {
+                crate::vmo::Vmo::create(a[0] as usize).map(|v| v.into_handle().into_raw() as u64)
             }
         }
         v::THREAD_YIELD => {

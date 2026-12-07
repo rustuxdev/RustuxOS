@@ -173,10 +173,55 @@ impl Vmo {
         }
     }
 
-    /// Maps at exactly `addr` (must be free). Only meaningful for file mappings; unsupported
-    /// for VMOs here — kept for API compatibility.
-    pub fn map_fixed(&self, _addr: usize, _offset: usize, _len: usize, _prot: u32) -> Result<Mapping> {
-        Err(Error::UNSUPPORTED)
+    /// Maps at exactly `addr` (must be free). Validated the vibeOS way (alignment, user
+    /// window, overlap) — overlap detection probes every page with mincore since the
+    /// kernel has no MAP_FIXED_NOREPLACE and no /proc/self/maps.
+    ///
+    /// PORT deviation: the copy is not coherent — writes through the mapping do not
+    /// reach the VMO. The Rustux kernel cannot alias private anonymous memory at two
+    /// addresses; real programs use `map` (window buffers never need fixed placement).
+    pub fn map_fixed(&self, addr: usize, offset: usize, len: usize, prot: u32) -> Result<Mapping> {
+        // The Rustux kernel's user VA window — the mmap validation in sys_mmap.
+        const LO: usize = 0x4000_0000_0000;
+        const HI: usize = 0x8000_0000_0000;
+        if len == 0
+            || addr & 4095 != 0
+            || offset & 4095 != 0
+            || addr < LO
+            || addr.checked_add(len).is_none_or(|e| e > HI)
+        {
+            return Err(Error::INVALID);
+        }
+        if prot & EXEC != 0 {
+            return Err(Error::ACCESS);
+        }
+        crate::handle::require_rights(self.0.raw(), vibe_abi::rights::MAP)?;
+        if prot & WRITE != 0 {
+            crate::handle::require_rights(self.0.raw(), vibe_abi::rights::WRITE)?;
+        }
+        backing_of(self.0.raw()).and_then(|(t, _)| if t == obj::VMO { Ok(()) } else { Err(Error::WRONG_TYPE) })?;
+        // Overlap probe: any already-mapped page in the range is ALREADY_EXISTS.
+        let plen = len.next_multiple_of(vm::PAGE_SIZE);
+        let mut a = addr;
+        while a < addr + plen {
+            if crate::sys::page_present(a) {
+                return Err(Error::ALREADY_EXISTS);
+            }
+            a += 4096;
+        }
+        // Fresh fixed anonymous mapping, initialised with the VMO's contents.
+        let mut pf = 0u64;
+        if prot & READ != 0 { pf |= sys::PROT_READ; }
+        if prot & WRITE != 0 { pf |= 2; } // PROT_WRITE
+        let p = sys::mmap_fixed_anon(addr, plen, pf)?;
+        let slice = core::ptr::slice_from_raw_parts_mut(p, plen);
+        // SAFETY: fresh mapping of plen bytes at addr.
+        let dst = unsafe { &mut *slice };
+        if let Err(e) = self.read_at(offset, &mut dst[..len.min(plen)]) {
+            let _ = sys::munmap(p, plen);
+            return Err(e);
+        }
+        Ok(Mapping { addr: p as usize, len: plen, owned: true })
     }
 
     /// Takes ownership of a raw VMO handle (the raw-syscall surface's shape).
