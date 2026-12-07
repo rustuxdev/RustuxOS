@@ -220,3 +220,45 @@ The full kernel panic story and live repro are in that report.
   use fcntl O_NONBLOCK on listener/accepted sockets instead.
 - newfstatat(AT_EMPTY_PATH) needs a valid pointer to an empty string,
   not NULL, and every path syscall wants a NUL-terminated string.
+
+## Testsuite sweep state (2026-12-07 evening)
+
+Per-module harness: `RUSTUXOS_UTEST_MODULE=<mod> RUSTUXOS_SERIAL=file:/tmp/log cargo xtask run-tests`.
+Never run parallel boots (shared log corrupts). Sweep runner: /tmp/sweep2.sh pattern.
+
+**FIXED — the big one**: `rt/thread.rs` trampoline closed the completion eventfd, but
+CLONE_FILES shares the fd table — the close destroyed the eventfd under the joiner,
+so EVERY thread join hung forever. Was the root cause of all sweep NO-RESULTs
+(crypto::, sched::, term::, basic::). Fix: never close efd in the shim; JoinHandle owns it.
+After the fix: mem:: 10/10, crypto:: 15/15 both pass with verdicts.
+
+**Open test failures (real, non-hang):**
+- text:: t_text.rs:87 — `sed -E 's/(a*)*b/x/g' a | wc -c` on a 100001-byte single-line
+  file: got 1 byte, want 100001. grep on the same file passes. Investigation notes:
+  input file is fine (grep reads it); sed is in a pipe. Kernel seqpacket semantics
+  verified correct (one record per read, surplus discarded — Linux-accurate).
+  Suspects: sed output write path or seqpacket large-stream behavior. Probe plan
+  (add to tshtest cases): `cat /bin/init | wc -c` vs `wc -c /bin/init` (pipe
+  streaming integrity with a big file), small-input sed sanity case.
+- archive:: t_archive.rs:84 — `gzip -1 < a.txt | zcat > b.txt`: "gzip: stdin: TOO_BIG".
+  fd_write chunks at 4094 (kernel record cap: UNIX_BUF-2, EMSGSIZE above) yet TOO_BIG
+  persists. Note the error LABEL is the input name — gzip reports write-side errors
+  under stdin's label, so this is likely still the stdout pipe write. Verify whether
+  gzip's Dst::Out write path actually routes through fd_write (chunked) — check
+  user/gzip/src tool.rs write path and rt/src/io.rs Stream::write.
+- fs:: t_fs.rs:60 — `fs::stat("//bin///init")` failed because test images lacked
+  /bin/init entirely. FIXED in xtask (a5591aa) — verify in next sweep.
+
+**Kernel facts confirmed this session:**
+- seqpacket rings: UNIX_BUF=4096 total bytes per direction; records are
+  2-byte-le-len + payload; write pushes only when the WHOLE framed record fits free
+  space; a 4094-byte record needs the ring completely empty. Correct but tiny —
+  streaming works only because reader/writer run concurrently.
+- read()/recvmsg on seqpacket: exactly one record per call, surplus past the buffer
+  DISCARDED silently (Linux MSG_TRUNC semantics). Readers must use buffers >= 4094.
+- eventfd: read/write/poll all implemented correctly in kernel.
+- clear_child_tid IS implemented at thread exit (zero + futex_wake) — join machinery OK.
+- getrandom: pure ChaCha20, never blocks, capped 4096/call (rt now chunks).
+
+**Threading works**: probe + crypto::random_threads pass. sched:: long-running under
+TCG — verify it's slowness not a hang (3 tests, scheduler stress).
