@@ -167,6 +167,26 @@ The full kernel panic story and live repro are in that report.
   xtask code that builds them.
 - Commit working states as you go; do not push unless asked.
 
+## Harness traps (learned the hard way, dec 7)
+
+- `cargo xtask build` must list EVERY userland package. `init` was missing
+  for weeks: every GUI boot silently ran a stale /init binary, and real
+  fixes looked broken (the tmpfs /tmp "failure" was a pre-mkdir binary).
+  When a boot behaves like old code, check the binary mtimes in
+  target/x86_64-unknown-none/release/ before anything else.
+- `pgrep -f`/`pkill -f` with a pattern that appears in YOUR OWN command
+  line kills your own shell (hit 3x). Kill qemu by exact pid, or use a
+  pattern not present in the kill command itself.
+- Kernel seqpacket record cap is UNIX_BUF-2 = 4094 bytes — writes above
+  EMSGSIZE. rt fd_write chunks at 4094 for everything (harmless for
+  files, required for the channel/pipe sockets).
+- Testsuite sweep: one module per VM boot (cross-module state stalls
+  after mem::'s memory-exhaustion test — uninvestigated). Harness:
+  RUSTUXOS_UTEST_MODULE=name:: cargo xtask run-tests, driven by
+  /tmp/sweep.sh; per-module logs at /tmp/sweep-<mod>.log.
+- crypto is CPU-heavy under TCG: a module boot needs ~4-7 min budget,
+  not 2.
+
 ## Phase 6 state (tmpfs /tmp)
 
 - init (and tshtest) mkdir a kernel vdir `/tmp` and mount a tmpfs over it
