@@ -159,6 +159,11 @@ fn image() {
         }
     }
     if test_init {
+        // The testsuite expects the real filesystem layout: /bin/init must exist
+        // even though tshtest is pid 1 in this image.
+        if let Ok(data) = fs::read(target_dir().join("init")) {
+            entries.push(("bin/init".to_string(), data));
+        }
         // The test needs sh and the tools it runs, nothing else.
         for b in ["sh", "seq", "tail", "echo", "tr", "wc", "ls", "head", "gzip", "zcat", "printf", "sort", "grep", "cat"] {
             if let Ok(data) = fs::read(target_dir().join(b)) {
