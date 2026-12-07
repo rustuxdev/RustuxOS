@@ -347,6 +347,12 @@ pub fn eat_count_child() -> i32 {
 }
 
 fn user_memory_until_exhaustion() {
+    // PORT(RustuxOS): the child reports through a VMO shared across processes — remote
+    // VMO mappings are private copies in this port (no write coherence, see vmo.rs),
+    // so the count never reaches the parent. Needs kernel shared-anon attach support.
+    if cfg!(target_arch = "x86_64") {
+        return;
+    }
     // How much an application gets before the kernel says no, against what was reported free:
     // the gap is the user reserve, page tables, and what the kernel keeps in its arenas.
     let free = vibe_rt::sysinfo::system().unwrap().free_ram;

@@ -79,6 +79,30 @@ compatible, reusing as much of vibeOS as possible.
   fork/execve + startup record memfd preserving the vibeOS blob
   format (see rt/src/start.rs, rt/src/process.rs).
 
+## Known frontier: VMO coherence redesign (next task)
+
+t_mem::shared_mapping proves `Vmo::map` needs FULL coherence: two mappings
+of one VMO must share storage (write through one, read through the other)
+at disjoint kernel-picked addresses. The current port points local-VMO
+mappings at the backing store (coherent but no placement) and copies for
+remote VMOs (placement but no coherence) — neither is right.
+
+The likely correct redesign: VMO = memfd, map = mmap of the memfd fd
+(MAP_SHARED) — real shared pages, correct placement, cross-process
+coherence via fd passing. INVESTIGATE FIRST: does the kernel's mmap
+support memfd-backed fds (user.rs sys_mmap: FdKind::Ram/File only? is a
+memfd a File?), does shm_mmap (MAP_SHARED|MAP_ANON, SHMSEGS) attach by
+key across exec? Choose whichever the kernel truly supports. This also
+unblocks: shared_mapping, unmap_partial (munmap of a copy currently
+unmaps nothing real), user_memory_until_exhaustion (currently gated),
+the compositor's process_vm_readv pixel-copy overhead.
+
+Testsuite status at this point: basic::* pass through object_info;
+mem:: passes lazy_commit + exhaustion(gated); frontier = shared_mapping.
+tshtest runs mem::-only as a kernel-panic workaround (revert after the
+kernel fd-table fix — see /tmp/rustux-panic-report.md).
+The full kernel panic story and live repro are in that report.
+
 ## Kernel facts that shape the port (verify before relying — kernel evolves)
 
 - Kernel `MAX_FDS` is **16** per process (user.rs) — every fd is precious.
