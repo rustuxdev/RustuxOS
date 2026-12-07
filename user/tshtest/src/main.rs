@@ -182,7 +182,9 @@ fn main() -> i32 {
         0,
     );
     println!("tshtest: mount /data -> {:?}", dr.map_err(|e| e.0));
-    kprobe();
+    if vibe_rt::fs::read_to_string("/etc/kprobe").is_ok() {
+        kprobe();
+    }
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
