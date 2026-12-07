@@ -321,10 +321,13 @@ pub fn fd_read(fd: u64, buf: &mut [u8]) -> Result<usize> {
 pub fn fd_write(fd: u64, buf: &[u8]) -> Result<usize> {
     // The kernel caps one seqpacket record at UNIX_BUF-2 = 4094 bytes (EMSGSIZE
     // above) and sh pipelines are seqpacket sockets — a stream write must chunk.
-    // Chunking regular files too is harmless: Linux writes may always return
-    // short, and full writes stay single-syscall under the cap. A failure after
-    // progress reports the progress, exactly like a Linux partial write.
-    const CHUNK: usize = 4094;
+    // 2048 matches the channel fragment size: the ring is only 4096 total, and a
+    // record above half of it cannot fit until the ring drains completely, which
+    // serialises writer and reader; smaller records pipeline. Chunking regular
+    // files too is harmless: Linux writes may always return short, and full
+    // writes stay single-syscall under the cap. A failure after progress reports
+    // the progress, exactly like a Linux partial write.
+    const CHUNK: usize = 2048;
     if buf.len() <= CHUNK {
         return sys(nr::WRITE, fd, ptr(buf.as_ptr()), buf.len() as u64, 0, 0, 0).map(|n| n as usize);
     }
