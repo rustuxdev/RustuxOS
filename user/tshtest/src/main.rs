@@ -225,6 +225,37 @@ fn main() -> i32 {
             sel = &one;
         }
     }
+    // Thread probe: random_threads-style hangs were seen in the sweep — is it
+    // join itself? Prints thread-probe lines before the module run.
+    // eventfd probe: write 8 bytes then ppoll — isolates kernel eventfd+poll
+    // from the join machinery (which hangs: body runs, join never returns).
+    match vibe_rt::sys::eventfd(0, 0) {
+        Ok(efd) => {
+            let one: u64 = 1;
+            let buf = unsafe { core::slice::from_raw_parts(&one as *const u64 as *const u8, 8) };
+            let w = vibe_rt::sys::fd_write(efd, buf);
+            println!("tshtest: efd write -> {:?}", w);
+            let rb = vibe_rt::sys::fd_read(efd, &mut [0u8; 8]);
+            println!("tshtest: efd read-after-write -> {:?}", rb);
+            let _ = vibe_rt::sys::fd_close(efd);
+        }
+        Err(e) => println!("tshtest: eventfd create err {:?}", e),
+    }
+    println!("tshtest: thread probe spawn");
+    let tr = vibe_rt::thread::spawn(|| {
+        println!("tshtest: thread probe body ran");
+        7u64
+    });
+    match tr {
+        Ok(j) => {
+            println!("tshtest: thread probe joining");
+            match j.join() {
+                Ok(v) => println!("tshtest: thread probe joined -> {}", v),
+                Err(e) => println!("tshtest: thread probe join err {:?}", e),
+            }
+        }
+        Err(e) => println!("tshtest: thread probe spawn err {:?}", e),
+    }
     let mods = sel;
     let mut tfails = 0;
     for &m in mods {

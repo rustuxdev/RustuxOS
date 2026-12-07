@@ -318,7 +318,10 @@ where
     // SAFETY: `one` is 8 bytes on the stack, alive for the call.
     let buf = unsafe { core::slice::from_raw_parts(&one as *const u64 as *const u8, 8) };
     let _ = sys::fd_write(efd, buf);
-    let _ = sys::fd_close(efd);
+    // The fd is NOT closed here: CLONE_FILES shares the fd table, so closing it
+    // would destroy the eventfd underneath the joiner (the write is lost with
+    // the object and the wait hangs forever). The JoinHandle owns the fd —
+    // join/drop closes it.
     THREAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     sys::exit_thread()
 }
