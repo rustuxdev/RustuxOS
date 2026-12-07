@@ -221,6 +221,21 @@ The full kernel panic story and live repro are in that report.
 - newfstatat(AT_EMPTY_PATH) needs a valid pointer to an empty string,
   not NULL, and every path syscall wants a NUL-terminated string.
 
+## Kernel status 2026-12-07 13:45 — ALL BOOTS BLOCKED on run-557
+
+The kernel team landed run-557 (SMP AP user-task dispatch) at 12:36. Since
+then EVERY boot fails pre-userspace: init executes ~20 KB of text then dies
+with `#PF err=0x14` (instruction-fetch not-present) on first entry into one
+deterministic text page (LOAD_BIAS+0x7000). The exec loader provably maps
+every page — full analysis in /tmp/rustux-panic-report.md updates 2+3. The
+kernel team is active and has the report. Do not burn time boot-testing
+until their tree settles — a watcher (/tmp/kernelwatch.sh) retries
+periodically. Everything userspace-side is committed and ready to verify:
+channel fragmentation (54957c4), fd_write 2048 chunking, thread join fix,
+/bin/init packing. First boots after the kernel heals: compare
+`cat /bin/init | wc -c` vs `wc -c /bin/init` in the tshtest output (pipe
+integrity), then run the full sweep, then archive::/text::/fs:: verdicts.
+
 ## Testsuite sweep state (2026-12-07 evening)
 
 Per-module harness: `RUSTUXOS_UTEST_MODULE=<mod> RUSTUXOS_SERIAL=file:/tmp/log cargo xtask run-tests`.
