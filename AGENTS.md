@@ -87,15 +87,35 @@ at disjoint kernel-picked addresses. The current port points local-VMO
 mappings at the backing store (coherent but no placement) and copies for
 remote VMOs (placement but no coherence) — neither is right.
 
-The likely correct redesign: VMO = memfd, map = mmap of the memfd fd
-(MAP_SHARED) — real shared pages, correct placement, cross-process
-coherence via fd passing. INVESTIGATE FIRST: does the kernel's mmap
-support memfd-backed fds (user.rs sys_mmap: FdKind::Ram/File only? is a
-memfd a File?), does shm_mmap (MAP_SHARED|MAP_ANON, SHMSEGS) attach by
-key across exec? Choose whichever the kernel truly supports. This also
-unblocks: shared_mapping, unmap_partial (munmap of a copy currently
-unmaps nothing real), user_memory_until_exhaustion (currently gated),
-the compositor's process_vm_readv pixel-copy overhead.
+KERNEL INVESTIGATION DONE (2026-12-07) — the redesign should use sysv shm:
+
+- memfd mmap is COPY-IN at mmap time (private snapshot) — NOT coherent.
+  MAP_SHARED file mappings are ENODEV in sys_mmap. Dead end.
+- Real shared memory = sysv shm, reached ONLY through the syscall-117
+  sys_ipc multiplex (x86_64 direct shmget=29/shmat=30 are NOT wired):
+  op 23 shmget(key,size,flags), op 21 shmat(id,addr,flags) — retval is
+  written indirectly through `third` (see user.rs:14399, write_task_u32),
+  op 22 shmdt(addr), op 24 shmctl(id,cmd,buf).
+- shmget(key=0 IPC_PRIVATE) always mints; ids are GLOBAL (generation in
+  high bits) — passable to children in the startup record with ZERO fd
+  cost (sidesteps MAX_FDS=16!). shmat aliases the same frames: coherent
+  intra- AND cross-process, correct disjoint placement, kernel picks
+  addresses.
+- HARD KERNEL LIMITS (user.rs:165-167): MAX_SHM_SEGS=16 global,
+  MAX_SHM_VMAS=8 per task, SHM_MAX_PAGES=512 (2 MiB max segment — one
+  1280x800x4 window buffer is ~4 MB, too big!). The port should use shm
+  for VMO backing AND the kernel effort should raise these limits
+  (segments at least 64-256, pages at least 4096/seg for 16 MiB).
+
+REDESIGN PLAN: Backing::VmoLocal { ptr, len } becomes { shmid, len };
+Vmo::create = shmget+shmat (keep ONE attachment in the creator for
+read_at); map/map_fixed = shmat (kernel picks addr / MAP_FIXED-style
+fixed attach — shmat takes an address); remote VMOs carry the same
+shmid, no pid+process_vm_readv needed; drop = shmdt + shmctl IPC_RMID
+when refcount zero. read_at/write_at for remote = shmat+read+shmdt
+(coherent!). The compositor can then mmap client window buffers directly
+instead of process_vm_readv copying. unmap_partial becomes real munmap/
+shmdt. Ungate: shared_mapping, user_memory_until_exhaustion.
 
 Testsuite status at this point: basic::* pass through object_info;
 mem:: passes lazy_commit + exhaustion(gated); frontier = shared_mapping.
