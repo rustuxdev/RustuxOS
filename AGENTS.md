@@ -291,3 +291,36 @@ After the fix: mem:: 10/10, crypto:: 15/15 both pass with verdicts.
 
 **Threading works**: probe + crypto::random_threads pass. sched:: long-running under
 TCG — verify it's slowness not a hang (3 tests, scheduler stress).
+
+## Boot-harness resilience (learned 2026-12-08, VM migration day)
+
+- The VM may reboot without warning (host migrations). NEVER keep
+  launcher scripts or serial logs in /tmp — use
+  `target/bootlogs/` inside the repo (launch-mm.sh, launch-gui.sh,
+  mm-serial.log). Recreate from git history if lost.
+- Launch pattern that survives shell teardown:
+  `setsid nohup target/bootlogs/launch-mm.sh > target/bootlogs/mm-build.log 2>&1 < /dev/null & disown`
+- Footgun upgrade: ANY kill command whose pattern text appears in the
+  same shell command line self-matches and kills the shell (pkill -f,
+  pgrep -f). Kill in a SEPARATE exec call from the launch, or use
+  `ps -eo pid,comm | awk '$2 ~ /^qemu/'` (comm never matches shells).
+
+## Pipe-scale hang investigation state (2026-12-08)
+
+- fk8/fk32 (8/32 KiB through pipes) byte-exact; fk40+ deadlocks hard
+  (deterministic, no exits, CPU spins, no kernel panic).
+- In-process chanprobe reproduces it: scale24/32 pass byte-exact,
+  scale40 hangs — so spawn/sh/pipes/fd-passing are INNOCENT; the bug
+  is in rt channel wire or the kernel seqpacket ring at >16-17
+  fragments. Threshold bisect (33/34/35/36/38) in tshtest chanprobe,
+  thread-isolated so stuck probes leak instead of hanging the boot.
+- Kernel ring facts (verified in user.rs ~52515-52900): seqpacket
+  writes are atomic whole-records with a 2-byte length prefix in a
+  4096-byte ring (mod-indexed, monotonic head/tail); a 2048-payload
+  record = 2050 frame so only ONE fits at a time — strict ping-pong.
+  Reads consume exactly one record per recv; blocking paths park in
+  WaitOn::UnixSend/UnixRecv. No accounting leak found by inspection.
+- Stuck markers exist in rt (WSTUCK/RSTUCK in channel.rs, SRSTUCK in
+  io.rs) but fd-2 of spawned pipeline children is NOT wired in the
+  tshtest harness — markers invisible cross-process. In-process
+  println probing is the working instrumentation.

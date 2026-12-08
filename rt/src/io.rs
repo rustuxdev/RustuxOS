@@ -187,6 +187,7 @@ impl Stream {
     /// Reads available bytes, blocking until at least one is available. `Ok(0)` = end of
     /// stream (peer closed / end of file).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut spins = 0u32;
         loop {
             match self.try_read(buf) {
                 Err(Error::SHOULD_WAIT) => {
@@ -196,6 +197,10 @@ impl Stream {
                     // Timeout-driven retry instead — a millisecond of idle
                     // latency, no dependence on kernel wakeups. try_read maps
                     // peer close to EOF (Ok(0)) itself.
+                    spins += 1;
+                    if spins % 4096 == 2048 {
+                        let _ = sys::fd_write(2, b"SRSTUCK\n");
+                    }
                     sys::nanosleep(1_000_000);
                 }
                 r => return r,

@@ -155,6 +155,142 @@ fn chanprobe() {
     } else {
         println!("chanprobe: big writer spawn failed");
     }
+    // 5. two back-to-back fragmented messages — message-boundary handling:
+    // wc-class readers consume one message per read; boundaries must survive.
+    {
+        let m1: alloc::vec::Vec<u8> = (0..9000u32).map(|i| (i % 253) as u8).collect();
+        let m2: alloc::vec::Vec<u8> = (0..7000u32).map(|i| (i % 241) as u8).collect();
+        let w2raw = {
+            let (w2, r2) = match Channel::create() {
+                Ok(p) => p,
+                Err(_) => {
+                    println!("chanprobe: two-msg create failed");
+                    return;
+                }
+            };
+            let m1c = m1.clone();
+            let m2c = m2.clone();
+            let t2 = vibe_rt::thread::spawn(move || {
+                let mut hs: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+                let r1 = w2.write_blocking(&m1c, &mut hs);
+                let r2r = w2.write_blocking(&m2c, &mut hs);
+                (r1, r2r)
+            });
+            let mut got1 = alloc::vec::Vec::new();
+            let mut got2 = alloc::vec::Vec::new();
+            let mut tries = 0u32;
+            let rd1 = loop {
+                match r2.read(&mut got1, &mut hh) {
+                    Err(vibe_rt::Error::SHOULD_WAIT) => {
+                        tries += 1;
+                        if tries > 200_000 {
+                            break Err(vibe_rt::Error::SHOULD_WAIT);
+                        }
+                        vibe_rt::sys::nanosleep(1_000_000);
+                    }
+                    x => break x,
+                }
+            };
+            let mut tries = 0u32;
+            let rd2 = loop {
+                match r2.read(&mut got2, &mut hh) {
+                    Err(vibe_rt::Error::SHOULD_WAIT) => {
+                        tries += 1;
+                        if tries > 200_000 {
+                            break Err(vibe_rt::Error::SHOULD_WAIT);
+                        }
+                        vibe_rt::sys::nanosleep(1_000_000);
+                    }
+                    x => break x,
+                }
+            };
+            let ok1 = got1 == m1;
+            let ok2 = got2 == m2;
+            println!(
+                "chanprobe: two-msg rd1={} len1={} ok1={} rd2={} len2={} ok2={}",
+                rd1.is_ok(),
+                got1.len(),
+                ok1,
+                rd2.is_ok(),
+                got2.len(),
+                ok2
+            );
+            if let Ok(t) = t2 {
+                let _ = t.join();
+            }
+        };
+    }
+    // 6. fine scale bisect in-process, thread-isolated: writer AND reader both
+    // in threads, main polls try_join — a permanently stuck pair leaks instead
+    // of hanging the boot, so every size reports.
+    for kb in [33usize, 34, 35, 36, 38, 40, 48] {
+        let len = kb * 1024;
+        let big: alloc::vec::Vec<u8> = (0..len as u32).map(|i| (i % 249) as u8).collect();
+        let (w, r) = match Channel::create() {
+            Ok(p) => p,
+            Err(_) => {
+                println!("chanprobe: bisect{} create failed", kb);
+                continue;
+            }
+        };
+        let bc = big.clone();
+        let wt = vibe_rt::thread::spawn(move || {
+            let mut hs: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+            w.write_blocking(&bc, &mut hs).map_err(|e| e)
+        });
+        let rt = vibe_rt::thread::spawn(move || {
+            let mut got: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            let mut hh2: alloc::vec::Vec<vibe_rt::Handle> = alloc::vec::Vec::new();
+            loop {
+                match r.read(&mut got, &mut hh2) {
+                    Err(vibe_rt::Error::SHOULD_WAIT) => vibe_rt::sys::nanosleep(1_000_000),
+                    x => return (x.is_ok(), got),
+                }
+            }
+        });
+        // Poll the reader for exit for up to ~30s; an exited thread joins fast.
+        let mut outcome = None;
+        for _ in 0..30_000u32 {
+            let exited = match &rt {
+                Ok(t) => t
+                    .info()
+                    .map(|i| i.state == 4)
+                    .unwrap_or(false),
+                Err(_) => true,
+            };
+            if exited {
+                break;
+            }
+            vibe_rt::sys::nanosleep(1_000_000);
+        }
+        let exited = match &rt {
+            Ok(t) => t
+                .info()
+                .map(|i| i.state == 4)
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if exited {
+            if let Ok(t) = rt {
+                outcome = t.join().ok();
+            }
+        }
+        match outcome {
+            Some((rdok, got)) => {
+                let ok = got == big;
+                println!(
+                    "chanprobe: bisect{} rd={} len={} ok={}",
+                    kb,
+                    rdok,
+                    got.len(),
+                    ok
+                );
+            }
+            None => println!("chanprobe: bisect{} STUCK (reader never finished)", kb),
+        }
+        // Leak whatever is still stuck — probes only, never join a stuck thread.
+        let _ = wt;
+    }
     println!("chanprobe: done");
 }
 
@@ -313,7 +449,15 @@ fn main() -> i32 {
         println!("tshtest: nanosleep 50ms -> {} ms", dt);
     }
     // Pipe size ladder: where does a large stream break?
-    for (name, kb) in [("k8", 8usize), ("k32", 32), ("k100", 100), ("k300", 300)] {
+    for (name, kb) in [
+        ("k8", 8usize),
+        ("k32", 32),
+        ("k40", 40),
+        ("k64", 64),
+        ("k65", 65),
+        ("k100", 100),
+        ("k300", 300),
+    ] {
         let p = alloc::format!("/tmp/f{}", name);
         let data = alloc::vec![0x61u8; kb * 1024];
         match vibe_rt::fs::write(&p, &data) {
@@ -321,10 +465,11 @@ fn main() -> i32 {
             Err(e) => println!("tshtest: ladder {} write {:?}", name, e),
         }
     }
+    chanprobe();
     let input = console_handle(0);
     let output = console_handle(1);
     let mut fails = 0;
-    let cases: [&str; 15] = [
+    let cases: [&str; 19] = [
         "seq 1 5 | tail -2",
         "echo Hello World | tr a-z A-Z | wc -c",
         "ls /bin | head -3",
@@ -338,10 +483,14 @@ fn main() -> i32 {
         // /bin/init is a few hundred KiB — many fragments.
         "cat /tmp/fk8 | wc -c",
         "cat /tmp/fk32 | wc -c",
+        "cat /tmp/fk40 | wc -c",
+        "cat /tmp/fk64 | wc -c",
+        "cat /tmp/fk65 | wc -c",
         "cat /tmp/fk100 | wc -c",
         "cat /tmp/fk300 | wc -c",
         "cat /bin/init | wc -c",
         "wc -c /bin/init",
+        "gzip -c /tmp/fk64 | zcat | wc -c",
         "gzip -c /bin/init | zcat | wc -c",
     ];
     for c in cases {
@@ -351,7 +500,6 @@ fn main() -> i32 {
             fails += 1;
         }
     }
-    chanprobe();
     println!("tshtest: done fails={}", fails);
     // The ported vibeOS suite: runs whatever is portable in this environment (no display,
     // no /data, no network beyond loopback — those tests skip or fail individually).

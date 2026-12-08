@@ -192,9 +192,16 @@ fn send_bytes_record(fd: u64, data: &[u8]) -> Result<()> {
 /// wait is timeout-driven: a short sleep, then retry. Worst case a millisecond
 /// of latency per ring roundtrip, no dependence on kernel wakeups at all.
 fn send_bytes_record_blocking(fd: u64, data: &[u8]) -> Result<()> {
+    let mut spins = 0u32;
     loop {
         match sys::sendto(fd, data.as_ptr() as u64, data.len() as u64, MSG_DONTWAIT, 0, 0) {
-            Err(Error::SHOULD_WAIT) => sys::nanosleep(1_000_000),
+            Err(Error::SHOULD_WAIT) => {
+                spins += 1;
+                if spins % 4096 == 2048 {
+                    let _ = sys::fd_write(2, b"WSTUCK\n");
+                }
+                sys::nanosleep(1_000_000);
+            }
             r => return r.map(|_| ()),
         }
     }
@@ -222,9 +229,16 @@ fn recv_with_fds(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
 /// send_bytes_record_blocking: native UnixRecvM waits are woken by the peer's
 /// send, ppoll waiters are not re-evaluated on this kernel.
 fn recv_with_fds_blocking(fd: u64, buf: &mut [u8]) -> Result<(usize, Vec<u64>)> {
+    let mut spins = 0u32;
     loop {
         match recv_with_fds_fl(fd, buf, MSG_DONTWAIT) {
-            Err(Error::SHOULD_WAIT) => sys::nanosleep(1_000_000),
+            Err(Error::SHOULD_WAIT) => {
+                spins += 1;
+                if spins % 4096 == 2048 {
+                    let _ = sys::fd_write(2, b"RSTUCK\n");
+                }
+                sys::nanosleep(1_000_000);
+            }
             r => return r,
         }
     }

@@ -330,7 +330,7 @@ fn qemu(args: &[&str]) -> ExitStatus {
 
 fn run() {
     image();
-    qemu(&["-display", "none"]);
+    qemu(&["-display", "gtk"]);
 }
 
 /// Boots the test-init image (serial shell pipeline tests + /bin/tests), headless,
