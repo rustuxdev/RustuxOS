@@ -46,7 +46,7 @@ use vibe_rt::input::{InputEvent, InputQueue};
 use vibe_rt::process::{self, Command};
 use vibe_rt::service::{self, Listener};
 use vibe_rt::sysinfo::{self, Timer};
-use vibe_rt::time::Instant;
+use vibe_rt::time::{Duration, Instant};
 use vibe_rt::{Error, Handle, println};
 use vibe_wm::{Config, Engine, HostAction, Status};
 
@@ -163,6 +163,9 @@ struct Compositor {
     sampler: Sampler,
     next_status: u64,
     next_clock_sync: u64,
+    /// Last time an accept error was logged (rate-limit: the listener
+    /// stays READABLE while a backlog conn can't be minted).
+    accept_err_at: Option<Instant>,
     perf: Perf,
     // Reused buffers (no per-frame allocation).
     rects: Vec<display::Rect>,
@@ -326,6 +329,7 @@ fn main() -> i32 {
         sampler: Sampler::default(),
         next_status: 0,
         next_clock_sync: 0,
+        accept_err_at: None,
         perf: Perf::default(),
         rects: Vec::with_capacity(32),
         items: Vec::with_capacity(limits::WAIT_MANY_MAX),
@@ -708,7 +712,19 @@ impl Compositor {
                 Ok(x) => x,
                 Err(vibe_rt::Error::SHOULD_WAIT) => return,
                 Err(e) => {
-                    println!("compositor: accept: {:?}", e);
+                    // A backlog conn that cannot be minted (e.g. ENFILE)
+                    // keeps the listener READABLE — the wait loop would
+                    // re-enter accept() immediately, so log at most once
+                    // per 5 s and sleep briefly to bound the retry rate.
+                    let now = Instant::now();
+                    if self
+                        .accept_err_at
+                        .is_none_or(|t| (now - t).as_secs() >= 5)
+                    {
+                        println!("compositor: accept: {:?}", e);
+                        self.accept_err_at = Some(now);
+                    }
+                    vibe_rt::time::sleep(Duration::from_millis(50));
                     return;
                 }
             };

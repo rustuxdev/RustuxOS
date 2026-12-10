@@ -12,7 +12,7 @@
 
 use alloc::vec::Vec;
 
-use vibe_abi::{CPU_ANY, info, obj, signals};
+use vibe_abi::{CPU_ANY, info, obj, rights, signals};
 
 use crate::error::{Error, Result};
 use crate::handle::{AsHandle, Backing, Handle, backing_of, object_info};
@@ -384,6 +384,15 @@ fn spawn_linux(
             s if Some(s) == stderr_slot => Some(2u64),
             _ => None,
         };
+        // A channel that cannot be read is a capability, never a stream — connector
+        // duplicates are exactly TRANSFER|WRITE|WAIT. It must not displace an
+        // inherited stdio fd: println!/fd_write(1) onto a seqpacket channel whose
+        // peer never drains is a blocking UnixSend that wedges the whole process
+        // (the initctl cap landing on the compositor's fd 1 did exactly that). It
+        // keeps its staged number; the record names it to the child either way.
+        let stdio_target = stdio_target.filter(|_| {
+            obj_type != obj::CHANNEL || crate::handle::has_rights(*h, rights::READ)
+        });
         match backing {
             Backing::Fd { fd, aux } => {
                 // Duplicate to a fresh non-CLOEXEC fd >= STAGE_MIN. F_DUPFD leaves CLOEXEC
