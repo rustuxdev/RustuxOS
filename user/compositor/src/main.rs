@@ -57,8 +57,8 @@ vibe_rt::entry!(main);
 
 /// Status (CPU, memory) sampling period while the panel is visible.
 const STATUS_PERIOD_MS: u64 = 2000;
-/// Fixed wait items before the client channels: input, listener, timer, display.
-const FIXED_ITEMS: usize = 4;
+/// Fixed wait items before the client channels: input, listener, timer, display, pointer.
+const FIXED_ITEMS: usize = 5;
 /// Clients the glue serves: one wait slot each, within the kernel's `wait_many` limit.
 const MAX_CLIENTS: usize = limits::WAIT_MANY_MAX - FIXED_ITEMS;
 
@@ -145,6 +145,8 @@ struct Compositor {
     theme_probe: Option<ThemeProbe>,
     display: Display,
     input: InputQueue,
+    /// Pointer evdev node (event1); `None` when the kernel exposes no pointer.
+    ptr: Option<InputQueue>,
     fb: Framebuffer,
     listener: Listener,
     timer: Timer,
@@ -185,6 +187,8 @@ fn main() -> i32 {
     // compositor spawned as pid 1 opens the devices itself.
     let display = Display::take_startup().or_else(|| Display::open_fb0().ok());
     let input = InputQueue::take_startup().or_else(|| InputQueue::open_event(0).ok());
+    // The pointer device is a separate evdev node; absent on kernels without one.
+    let ptr = InputQueue::open_event(1).ok();
     let (Some(display), Some(input)) = (display, input) else {
         println!("compositor: needs the display and input handles");
         return 1;
@@ -306,6 +310,7 @@ fn main() -> i32 {
         theme_probe: None,
         display,
         input,
+        ptr,
         fb,
         listener,
         timer,
@@ -509,6 +514,12 @@ impl Compositor {
             0
         };
         self.items.push(wait_item(&self.display, ds));
+        // Slot 4 is fixed so client indices stay stable; a dead timer item stands in
+        // for the pointer queue on kernels without one.
+        self.items.push(match &self.ptr {
+            Some(p) => wait_item(p, signals::READABLE),
+            None => wait_item(&self.timer, 0),
+        });
         for c in &self.clients {
             let mut s = signals::PEER_CLOSED;
             if c.readable() {
@@ -559,15 +570,27 @@ impl Compositor {
                     }
                 }
             }
-            if self.decoder.debug_chord && self.opts.debug_keys {
-                println!("compositor: debug chord, crashing on purpose");
-                panic!("debug chord");
+        }
+        if self.items[4].observed & signals::READABLE != 0
+            && let Some(p) = &self.ptr
+        {
+            for _ in 0..4 {
+                match p.read(&mut self.evs[..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        self.decoder.feed(&mut self.eng, now, &self.evs[..n]);
+                    }
+                }
             }
-            self.decoder.debug_chord = false;
-            if self.decoder.last_key_ns != 0 {
-                self.perf.key_pending = Some((self.decoder.last_key_ns, self.eng.stats().commits));
-                self.decoder.last_key_ns = 0;
-            }
+        }
+        if self.decoder.debug_chord && self.opts.debug_keys {
+            println!("compositor: debug chord, crashing on purpose");
+            panic!("debug chord");
+        }
+        self.decoder.debug_chord = false;
+        if self.decoder.last_key_ns != 0 {
+            self.perf.key_pending = Some((self.decoder.last_key_ns, self.eng.stats().commits));
+            self.decoder.last_key_ns = 0;
         }
         for k in 0..self.clients.len() {
             let obs = self.items.get(FIXED_ITEMS + k).map_or(0, |i| i.observed);

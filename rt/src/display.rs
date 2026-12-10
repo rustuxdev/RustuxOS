@@ -27,7 +27,7 @@ pub use vibe_abi::DisplayInfo;
 pub use vibe_abi::DisplayRect as Rect;
 pub use vibe_abi::display::{
     CACHE_DEFAULT, CACHE_DEVICE, CACHE_WRITE_COMBINE, CURSOR_SIZE, FLAG_CURSOR_TRACKING,
-    FLAG_CURSOR_VISIBLE, FORMAT_ARGB8888, FORMAT_XRGB8888, RECTS_MAX,
+    FLAG_CURSOR_VISIBLE, FLAG_NO_HW_CURSOR, FORMAT_ARGB8888, FORMAT_XRGB8888, RECTS_MAX,
 };
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
@@ -119,7 +119,8 @@ impl Display {
         i.fb_size = m.fb_size;
         i.format = FORMAT_XRGB8888;
         // No hardware cursor, no modesetting, no kernel-side cursor tracking on fbdev:
-        // the compositor draws the cursor itself. Flags stay 0.
+        // the compositor draws the cursor itself.
+        i.flags = FLAG_NO_HW_CURSOR;
         let _ = (FLAG_CURSOR_VISIBLE, FLAG_CURSOR_TRACKING, FORMAT_ARGB8888);
         Ok(i)
     }

@@ -219,10 +219,15 @@ The full kernel panic story and live repro are in that report.
 
 ## Current limitations (by design, do not "fix" accidentally)
 
-- No pointer/mouse input reaches userspace yet: the kernel drops
-  EV_REL/EV_ABS before evdev (parallel kernel work will fix). The
-  desktop is keyboard-driven until then; input.rs already decodes
-  all event types so pointer support activates with zero changes.
+- Pointer input works: the kernel exposes the virtio-tablet as
+  /dev/input/event1 (pixel-scaled EV_ABS + BTN_*, SYN_REPORT frames);
+  the compositor polls it as a second InputQueue and draws a software
+  cursor (Display::info reports FLAG_NO_HW_CURSOR — move_cursor /
+  track_cursor are no-op stubs, do not rely on them). Verified
+  2026-12-10: QMP abs moves track pixel-exact, BTN_LEFT opens the
+  launcher and launches apps. Known separate issue: Terminal's
+  channel UnixSend to the compositor stalls on launch (seqpacket
+  ring serialization, pre-existing).
 - Framebuffer is a fixed-resolution CPU canvas: no mmap, no
   modesetting — display writes go through lseek+write of damage rows
   (fbdev positional write; pwrite is block-device-only in the kernel).
