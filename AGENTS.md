@@ -143,6 +143,11 @@ The full kernel panic story and live repro are in that report.
 ## Kernel facts that shape the port (verify before relying — kernel evolves)
 
 - Kernel `MAX_FDS` is **16** per process (user.rs) — every fd is precious.
+- Kernel `MAX_UNIX` is **128** unix sockets+conns globally (raised from 16 in
+  linux-rust 9572861 — a GUI session legitimately needs ~7: the initctl pair,
+  a listener, and ~3 channel pairs per app; 16 was exhausted before the first
+  app finished connecting, failing accept4 with ENFILE while the listener
+  stayed READABLE — a userspace hot-spin).
   Spawn stages pass-downs with F_DUPFD above the stdio range, handles per
   spawn are capped at 12, and anything holding per-client fds
   (compositor!) must budget them. This limit is expected to rise with
