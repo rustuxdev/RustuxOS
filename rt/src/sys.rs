@@ -348,6 +348,12 @@ pub fn fd_write(fd: u64, buf: &[u8]) -> Result<usize> {
     Ok(done)
 }
 
+/// One WRITE syscall with no chunking — for plain files and devices where
+/// fd_write's seqpacket record cap does not apply.
+pub fn fd_write_raw(fd: u64, buf: &[u8]) -> Result<usize> {
+    sys(nr::WRITE, fd, ptr(buf.as_ptr()), buf.len() as u64, 0, 0, 0).map(|n| n as usize)
+}
+
 pub fn fd_pread(fd: u64, buf: &mut [u8], off: u64) -> Result<usize> {
     sys(nr::PREAD64, fd, ptr_mut(buf.as_mut_ptr()), buf.len() as u64, off, 0, 0)
         .map(|n| n as usize)

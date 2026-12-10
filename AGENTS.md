@@ -233,8 +233,10 @@ The full kernel panic story and live repro are in that report.
   (fbdev positional write; pwrite is block-device-only in the kernel).
 - fbcon fights the compositor: kernel log output renders/scrolls in
   the same framebuffer and there is no KDSETMODE/graphics-mode control
-  yet (parallel kernel work). Until then display.rs repaints the full
-  screen each frame (INTERIM hack, marked in the code).
+  yet (parallel kernel work). Presents now honor damage rects; the
+  compositor pushes a full-screen rect every 64th presented frame to
+  repair fbcon scribbles (repainting 4 MiB per frame made the pointer
+  unusably sluggish — reverted to damage-only + periodic repair).
 - Kernel accept4 EINVALs SOCK_NONBLOCK ("no nonblocking sockets") —
   use fcntl O_NONBLOCK on listener/accepted sockets instead.
 - newfstatat(AT_EMPTY_PATH) needs a valid pointer to an empty string,

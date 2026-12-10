@@ -175,6 +175,8 @@ struct Compositor {
     enc_h: Vec<u32>,
     cursor: Box<[u32; 64 * 64]>,
     first_frame: bool,
+    /// Presented frames since the last full-screen repaint (kernel fbcon repair).
+    fbcon_ctr: u32,
     start_ns: u64,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
@@ -335,6 +337,7 @@ fn main() -> i32 {
         enc_h: Vec::new(),
         cursor: Box::new([0; 64 * 64]),
         first_frame: true,
+        fbcon_ctr: 0,
         start_ns,
         wm_seen: (Vec::new(), false, false),
     };
@@ -452,6 +455,13 @@ impl Compositor {
         }
         if self.rects.is_empty() {
             return;
+        }
+        // Periodic full repaint repairs kernel fbcon scribbles on the shared
+        // framebuffer (no KDSETMODE yet); between repairs only damage is copied.
+        self.fbcon_ctr += 1;
+        if self.fbcon_ctr >= 64 {
+            self.fbcon_ctr = 0;
+            self.rects.push(display::Rect::new(0, 0, w as u32, h as u32));
         }
         if let Some(p) = &mut self.theme_probe
             && p.waiting.is_empty()

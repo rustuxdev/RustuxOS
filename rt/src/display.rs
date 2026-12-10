@@ -158,17 +158,11 @@ impl Display {
         let m = probe(fd)?;
         let sw = m.stride.min(stride as u32);
         let sh = m.height;
-        // INTERIM full-repaint: the kernel's fbcon writes/scrollers the same framebuffer
-        // with no way to suspend it from userspace yet (no KDSETMODE — kernel-side gap),
-        // tearing partial copies. Repaint everything until the kernel grows the control.
-        // Cost: one width*height*4 memcpy per presented frame.
-        let full = [Rect {
-            x: 0,
-            y: 0,
-            w: sw,
-            h: sh,
-        }];
-        let damage = core::slice::from_ref(&full[0]);
+        // The kernel's fbcon writes/scrolls the same framebuffer with no way to suspend it
+        // from userspace yet (no KDSETMODE — kernel-side gap), so stray kernel text can
+        // clobber any rows at any time. The compositor mixes a periodic full-screen rect
+        // into its damage list to repair that; between repairs we honor real damage —
+        // repainting 4 MiB per frame made pointer motion unusably sluggish.
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         for r in damage.iter().take(RECTS_MAX) {
             if r.x >= sw || r.y >= sh {
@@ -176,13 +170,18 @@ impl Display {
             }
             let w = r.w.min(sw - r.x);
             let yend = (r.y as u64 + r.h as u64).min(sh as u64) as u32;
+            // A full-width rect on a matching-pitch canvas is one contiguous span —
+            // a single positioned write instead of a seek+write per row.
+            let whole = r.x == 0 && w == sw && stride as u32 == m.stride;
             let mut row = r.y;
             while row < yend {
-                let off = (row as u64) * (stride as u64) * 4 + (r.x as u64) * 4;
-                let len = (w as usize) * 4;
-                // SAFETY: the rectangle is clipped to the screen, the canvas is stride*height
-                // pixels, and the caller guarantees `pixels` is that canvas' base; the kernel
-                // copies the slice synchronously and does not retain it.
+                let off = (row as u64) * (m.stride as u64) * 4 + (r.x as u64) * 4;
+                let rows = if whole { yend - r.y } else { 1 };
+                let len = (w as usize) * 4 * rows as usize;
+                // SAFETY: the span is clipped to the screen, the canvas is stride*height
+                // pixels (contiguous when pitch matches), and the caller guarantees
+                // `pixels` is that canvas' base; the kernel copies the slice synchronously
+                // and does not retain it.
                 let src = unsafe {
                     core::slice::from_raw_parts(
                         (pixels as *const u8).add((row as usize) * stride * 4 + (r.x as usize) * 4),
@@ -192,17 +191,18 @@ impl Display {
                 // The kernel's fbdev write path is positional (lseek+write at the OFD
                 // position; pwrite answers ESPIPE for char devices, like Linux). The
                 // compositor owns this fd exclusively and is single-threaded, so the
-                // seek/write pair is race-free here.
+                // seek/write pair is race-free here. Raw write: the seqpacket chunk cap
+                // in fd_write does not apply to a character device.
                 sys::lseek(fd, off as i64, 0)?;
                 let mut done = 0usize;
                 while done < len {
-                    match sys::fd_write(fd, &src[done..]) {
+                    match sys::fd_write_raw(fd, &src[done..]) {
                         Ok(0) => break,
                         Ok(n) => done += n,
                         Err(e) => return Err(e),
                     }
                 }
-                row += 1;
+                row += rows;
             }
         }
         Ok(SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1)
