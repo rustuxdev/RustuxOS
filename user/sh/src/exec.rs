@@ -846,7 +846,7 @@ impl Shell {
             if name == DEV_NULL {
                 if r.kind == RedirKind::In {
                     // A channel whose writer is gone: the end of input at once.
-                    match Channel::create() {
+                    match Channel::create_stream() {
                         Ok((_, rd)) => o.input = Some(rd.into_handle()),
                         Err(e) => {
                             return Err(self.redir_fail(&o, &format!("{}: {}", name, msg(e))));
@@ -1063,8 +1063,10 @@ impl Shell {
         self.flush_out();
         let n = procs.len();
         let size = (!background && self.term.ctl.is_some()).then_some(self.term.size);
+        // Pipe stages are byte streams — POSIX children read() in any size
+        // and seqpacket records would drop surplus bytes on a short read.
         let mut pipes: Vec<(Option<Handle>, Option<Handle>)> = (1..n)
-            .map(|_| match Channel::create() {
+            .map(|_| match Channel::create_stream() {
                 Ok((w, r)) => (Some(w.into_handle()), Some(r.into_handle())),
                 Err(_) => (None, None),
             })
@@ -1197,11 +1199,13 @@ impl Shell {
     }
 }
 
-/// A channel holding `text`, then closed: a here-document's input.
+/// A stream holding `text`, then closed: a here-document's input. Written raw —
+/// an envelope's header bytes would land in the child's stdin verbatim.
 fn heredoc(text: &[u8]) -> Result<Handle, Error> {
-    let (w, r) = Channel::create()?;
-    for chunk in text.chunks(vibe_rt::abi::limits::MSG_BYTES_MAX) {
-        sys::channel_write(w.as_handle().raw(), chunk, &[])?;
+    let (w, r) = Channel::create_stream()?;
+    let fd = vibe_rt::handle::fd_of(w.as_handle().raw())?;
+    for chunk in text.chunks(2048) {
+        sys::fd_write(fd, chunk)?;
     }
     Ok(r.into_handle())
 }

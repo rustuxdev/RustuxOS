@@ -236,7 +236,7 @@ struct SockAddrIn([u8; 16]);
 impl SockAddrIn {
     fn from_abi(a: &SockAddr) -> SockAddrIn {
         let mut v = [0u8; 16];
-        v[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        v[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
         v[2..4].copy_from_slice(&a.port.to_be_bytes());
         v[4..8].copy_from_slice(&a.addr[..4]);
         SockAddrIn(v)

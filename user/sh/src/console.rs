@@ -120,5 +120,5 @@ fn forward(s: &mut Session, mut bytes: &[u8]) {
         let _ = s.interrupt();
         bytes = &bytes[i + 1..];
     }
-    s.send(bytes);
+    let _ = s.send(bytes);
 }

@@ -72,7 +72,7 @@ impl Shell {
             return self.input.handle().duplicate(rights::SAME);
         }
         // End of input at once.
-        Channel::create().map(|(a, _)| a.into_handle())
+        Channel::create_stream().map(|(a, _)| a.into_handle())
     }
 
     /// The first command of a job with no `<` reads the shell's own input (the terminal's

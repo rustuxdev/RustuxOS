@@ -38,12 +38,14 @@
 
 use alloc::vec::Vec;
 
-use vibe_abi::{limits, signals};
+use vibe_abi::{limits, obj, signals};
 
 use crate::channel::Channel;
 use crate::error::{Error, Result};
 use crate::handle::{Handle, wait_item, wait_many};
+use crate::io::Stream;
 use crate::process::{Command, Process};
+use crate::sys;
 use crate::time::Instant;
 use crate::tty::{Control, Notice, WinSize};
 
@@ -181,14 +183,57 @@ impl Child {
 /// A program running on streams this session owns (see the module docs).
 pub struct Session {
     child: Child,
-    input: Option<Channel>,
-    output: Channel,
+    io: Io,
     /// Input waiting for room in the program's queue.
     pending: Vec<u8>,
     /// Close the input once `pending` is sent.
     close_after: bool,
     output_closed: bool,
     buf: Vec<u8>,
+}
+
+/// The program's stream ends: either the vibeOS channel pair or one pty master
+/// (read = program output, write = program input) for POSIX programs that need
+/// a real tty — bash, dash, ncurses apps all refuse interactivity on a pipe.
+enum Io {
+    Channels {
+        input: Option<Channel>,
+        output: Channel,
+    },
+    Pty(Stream),
+}
+
+/// `/dev/ptmx` minor that mints a master+slave pair (major 5): open target of
+/// [`pty_pair`]. The kernel resolves `dev/pts/N` slave opens itself.
+const TIOCGPTN: u64 = 0x80045430;
+const TIOCSPTLCK: u64 = 0x40045431;
+const TIOCSWINSZ: u64 = 0x5414;
+
+/// Opens a pty pair: nonblocking master + slave raw fd.
+fn pty_pair() -> Result<(u64, u64)> {
+    use sys::open_flags as f;
+    let m = sys::openat(
+        sys::AT_FDCWD,
+        b"/dev/ptmx\0",
+        f::O_RDWR | f::O_CLOEXEC | f::O_NONBLOCK | 0o400, // 0o400 = O_NOCTTY
+        0,
+    )?;
+    let mut n: u32 = 0;
+    let unlock: u32 = 0;
+    let r = sys::ioctl(m, TIOCGPTN, (&mut n) as *mut u32 as u64)
+        .and_then(|_| sys::ioctl(m, TIOCSPTLCK, &unlock as *const u32 as u64));
+    if r.is_err() {
+        let _ = sys::fd_close(m);
+        return Err(r.err().unwrap());
+    }
+    let path = alloc::format!("/dev/pts/{}\0", n);
+    match sys::openat(sys::AT_FDCWD, path.as_bytes(), f::O_RDWR | f::O_CLOEXEC, 0) {
+        Ok(s) => Ok((m, s)),
+        Err(e) => {
+            let _ = sys::fd_close(m);
+            Err(e)
+        }
+    }
 }
 
 impl Session {
@@ -201,7 +246,11 @@ impl Session {
 
     /// [`Session::spawn`], passing `extra` handles after the session's (a resource, say).
     pub fn spawn_with(cmd: Command, size: Option<WinSize>, extra: Vec<Handle>) -> Result<Session> {
-        let (input, child_in) = Channel::create()?;
+        // The input is a byte-STREAM conn: the child's stdin is shared with
+        // the driver and POSIX programs read() it in any size — seqpacket
+        // would drop the surplus of each record past a short read (bash's
+        // `read(0, _, 1)` loses every line but its first byte).
+        let (input, child_in) = Channel::create_stream()?;
         let (output, child_out) = Channel::create()?;
         let mut cmd = cmd
             .handle(child_in.into_handle())
@@ -222,8 +271,48 @@ impl Session {
         let proc = cmd.spawn()?;
         Ok(Session {
             child: Child::new(proc, ctl),
-            input: Some(input),
-            output,
+            io: Io::Channels {
+                input: Some(input),
+                output,
+            },
+            pending: Vec::new(),
+            close_after: false,
+            output_closed: false,
+            buf: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Starts `cmd` on a pty: the slave is its stdin/stdout/stderr (a real tty —
+    /// `isatty` answers, termios and WINSIZE ioctls work), the master is the
+    /// session's input and output in one. For POSIX programs — a native app
+    /// speaks the channel convention and wants [`Session::spawn`].
+    pub fn spawn_pty(cmd: Command, size: Option<WinSize>, extra: Vec<Handle>) -> Result<Session> {
+        let (m, s) = pty_pair()?;
+        if let Some(ws) = size {
+            // winsize {u16 row; u16 col; u16 xpixel; u16 ypixel}
+            let winsz: [u16; 4] = [ws.rows, ws.cols, ws.width_px, ws.height_px];
+            let _ = sys::ioctl(m, TIOCSWINSZ, winsz.as_ptr() as u64);
+        }
+        // The slave is one stream object passed as all three std streams.
+        let sh = crate::handle::register_fd(obj::FILE, s)?;
+        let mut cmd = cmd
+            .handle_ref(&sh)
+            .handle_ref(&sh)
+            .stderr_ref(&sh);
+        for h in extra {
+            cmd = cmd.handle(h);
+        }
+        let proc = match cmd.spawn() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = sys::fd_close(m);
+                return Err(e);
+            }
+        };
+        let master = Stream::new(crate::handle::register_fd(obj::FILE, m)?)?;
+        Ok(Session {
+            child: Child::new(proc, None),
+            io: Io::Pty(master),
             pending: Vec::new(),
             close_after: false,
             output_closed: false,
@@ -244,13 +333,21 @@ impl Session {
     }
 
     /// Our end of the program's input (`None` once closed).
-    pub fn input(&self) -> Option<&Channel> {
-        self.input.as_ref()
+    pub fn input(&self) -> Option<&Handle> {
+        match &self.io {
+            Io::Channels { input, .. } => {
+                input.as_ref().map(crate::handle::AsHandle::as_handle)
+            }
+            Io::Pty(m) => (!self.close_after).then(|| m.handle()),
+        }
     }
 
     /// Our end of the program's output.
-    pub fn output(&self) -> &Channel {
-        &self.output
+    pub fn output(&self) -> &Handle {
+        match &self.io {
+            Io::Channels { output, .. } => crate::handle::AsHandle::as_handle(output),
+            Io::Pty(m) => m.handle(),
+        }
     }
 
     pub fn control(&self) -> Option<&Control> {
@@ -273,13 +370,35 @@ impl Session {
         let mut total = 0;
         let mut hs = Vec::new();
         while total < budget && !self.output_closed {
-            match self.output.read(&mut self.buf, &mut hs) {
-                Ok(()) => {
-                    total += self.buf.len();
-                    feed(&self.buf);
+            match &mut self.io {
+                Io::Channels { output, .. } => match output.read(&mut self.buf, &mut hs) {
+                    Ok(()) => {
+                        total += self.buf.len();
+                        feed(&self.buf);
+                    }
+                    Err(Error::SHOULD_WAIT) => break,
+                    Err(_) => self.output_closed = true,
+                },
+                Io::Pty(m) => {
+                    let fd = match crate::handle::fd_of(m.handle().raw()) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            self.output_closed = true;
+                            break;
+                        }
+                    };
+                    self.buf.resize(4096, 0);
+                    match sys::fd_read(fd, &mut self.buf) {
+                        Ok(0) => self.output_closed = true,
+                        Ok(n) => {
+                            self.buf.truncate(n);
+                            total += n;
+                            feed(&self.buf);
+                        }
+                        Err(Error::SHOULD_WAIT) => break,
+                        Err(_) => self.output_closed = true,
+                    }
                 }
-                Err(Error::SHOULD_WAIT) => break,
-                Err(_) => self.output_closed = true,
             }
         }
         total
@@ -289,12 +408,16 @@ impl Session {
     /// [`INPUT_MAX`]) for [`Session::flush`]. Returns the bytes accepted (fewer than
     /// `data.len()` only when the backlog is full; nothing once the input is closed).
     pub fn send(&mut self, data: &[u8]) -> usize {
-        let Some(input) = &self.input else { return 0 };
-        if data.is_empty() || self.close_after {
+        if data.is_empty() || self.close_after || !self.input_open() {
             return 0;
         }
         if self.pending.is_empty() {
-            match write_some(input, data) {
+            let r = match &self.io {
+                Io::Channels { input: Some(input), .. } => write_some(input, data),
+                Io::Channels { .. } => return data.len(),
+                Io::Pty(m) => write_some_fd(crate::handle::fd_of(m.handle().raw()).unwrap_or(u64::MAX), data),
+            };
+            match r {
                 Ok(n) if n == data.len() => return n,
                 Ok(n) => return n + self.keep(&data[n..]),
                 // The program is gone (or closed its input): nothing to keep.
@@ -316,54 +439,97 @@ impl Session {
     pub fn discard_pending_input(&mut self) -> usize {
         let n = self.pending.len();
         self.pending.clear();
-        if self.close_after {
-            self.input = None;
+        if self.close_after
+            && let Io::Channels { input, .. } = &mut self.io
+        {
+            *input = None;
         }
         n
+    }
+
+    /// The input side still exists to write to.
+    fn input_open(&self) -> bool {
+        match &self.io {
+            Io::Channels { input, .. } => input.is_some(),
+            Io::Pty(_) => !self.close_after,
+        }
+    }
+
+    /// Closes the channel input end once `pending` is drained (a pty master's
+    /// write direction stays — end of input there is the master closing).
+    fn retire_input_if_drained(&mut self) {
+        if self.close_after && self.pending.is_empty()
+            && let Io::Channels { input, .. } = &mut self.io
+        {
+            *input = None;
+        }
     }
 
     /// Ends the program's input (end of stream) once everything accepted was sent.
     pub fn close_input(&mut self) {
         self.close_after = true;
-        if self.pending.is_empty() {
-            self.input = None;
+        if self.pending.is_empty()
+            && let Io::Channels { input, .. } = &mut self.io
+        {
+            *input = None;
         }
     }
 
     /// True while input or a WINSIZE waits for room: wait for `WRITABLE` on
     /// [`Session::input`], then call [`Session::flush`].
     pub fn input_blocked(&self) -> bool {
-        (!self.pending.is_empty() && self.input.is_some()) || self.child.size_pending()
+        (!self.pending.is_empty() && self.input_open()) || self.child.size_pending()
     }
 
     /// Retries what could not be sent.
     pub fn flush(&mut self) {
         self.child.flush();
-        if let Some(input) = &self.input
-            && !self.pending.is_empty()
-        {
-            match write_some(input, &self.pending) {
+        if !self.pending.is_empty() {
+            let r = match &self.io {
+                Io::Channels { input: Some(input), .. } => write_some(input, &self.pending),
+                Io::Pty(m) => write_some_fd(
+                    crate::handle::fd_of(m.handle().raw()).unwrap_or(u64::MAX),
+                    &self.pending,
+                ),
+                Io::Channels { .. } => Err(Error::PEER_CLOSED),
+            };
+            match r {
                 Ok(n) => {
                     self.pending.drain(..n);
                 }
                 Err(_) => self.pending.clear(),
             }
         }
-        if self.close_after && self.pending.is_empty() {
-            self.input = None;
-        }
+        self.retire_input_if_drained();
     }
 
     pub fn set_size(&mut self, ws: WinSize) {
-        self.child.set_size(ws);
+        match &self.io {
+            Io::Channels { .. } => self.child.set_size(ws),
+            Io::Pty(m) => {
+                if let Ok(fd) = crate::handle::fd_of(m.handle().raw()) {
+                    let winsz: [u16; 4] = [ws.rows, ws.cols, ws.width_px, ws.height_px];
+                    let _ = sys::ioctl(fd, TIOCSWINSZ, winsz.as_ptr() as u64);
+                }
+            }
+        }
     }
 
     pub fn read_control(&mut self) {
         self.child.read_control();
     }
 
-    /// Ctrl-C (see [`Child::interrupt`]).
+    /// Ctrl-C (see [`Child::interrupt`]). A pty session has no control channel:
+    /// INTR is the byte a tty's line discipline turns into SIGINT — and with the
+    /// kernel's raw pty rings it reaches a raw-mode reader (readline aborts the
+    /// line, vi suspends) — written to the master, never a kill.
     pub fn interrupt(&mut self) -> Interrupted {
+        if let Io::Pty(m) = &self.io
+            && let Ok(fd) = crate::handle::fd_of(m.handle().raw())
+        {
+            let _ = sys::fd_write(fd, b"\x03");
+            return Interrupted::Delivered;
+        }
         self.child.interrupt()
     }
 
@@ -384,11 +550,45 @@ impl Session {
 /// returns the bytes written. Errors other than a full queue (`PEER_CLOSED`) are returned
 /// only if nothing was written.
 fn write_some(ch: &Channel, data: &[u8]) -> Result<usize> {
+    let fd = crate::handle::fd_of(crate::handle::AsHandle::as_handle(ch).raw())?;
     let mut done = 0;
     while done < data.len() {
-        let n = (data.len() - done).min(limits::MSG_BYTES_MAX);
-        match ch.write(&data[done..done + n], &mut Vec::new()) {
-            Ok(()) => done += n,
+        // A bare seqpacket record, no channel envelope: the child's stdin is a byte
+        // stream — a POSIX program reads it with plain read() and must not see the
+        // envelope's header bytes. 2048 matches the wire's RECORD_CAP pipelining.
+        let n = (data.len() - done).min(2048);
+        match sys::sendto(
+            fd,
+            data[done..].as_ptr() as u64,
+            n as u64,
+            sys::MSG_DONTWAIT,
+            0,
+            0,
+        ) {
+            // Stream conns take a partial write; seqpacket is all-or-nothing.
+            Ok(k) => done += k as usize,
+            Err(e) => {
+                if matches!(e, Error::SHOULD_WAIT) || done != 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// The raw-fd sibling of [`write_some`] (pty master): nonblocking `write(2)`
+/// until SHOULD_WAIT, error, or `data` drained.
+fn write_some_fd(fd: u64, data: &[u8]) -> Result<usize> {
+    if fd == u64::MAX {
+        return Err(Error::BAD_HANDLE);
+    }
+    let mut done = 0;
+    while done < data.len() {
+        match sys::fd_write(fd, &data[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
             Err(Error::SHOULD_WAIT) => break,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
@@ -446,13 +646,15 @@ pub fn capture(
         cap.output.extend_from_slice(&b[..b.len().min(room)]);
     };
     loop {
-        if let Some(i) = &s.input {
+        if let Io::Channels { input: Some(i), .. } = &s.io {
             match write_some(i, rest) {
                 Ok(n) => rest = &rest[n..],
                 Err(_) => rest = &[],
             }
-            if rest.is_empty() {
-                s.input = None;
+            if rest.is_empty()
+                && let Io::Channels { input, .. } = &mut s.io
+            {
+                *input = None;
             }
         }
         s.read_output(READ_BUDGET, |b| keep(b, &mut cap));
@@ -460,14 +662,14 @@ pub fn capture(
         let late = deadline.is_some_and(|d| Instant::now() >= d);
         let mut items = [
             wait_item(s.process(), signals::TERMINATED),
-            wait_item(&s.output, signals::READABLE | signals::PEER_CLOSED),
-            wait_item(&s.output, 0),
+            wait_item(s.output(), signals::READABLE | signals::PEER_CLOSED),
+            wait_item(s.output(), 0),
         ];
         let mut n = 1;
         if !s.output_closed {
             n = 2;
         }
-        if let Some(i) = &s.input {
+        if let Some(i) = s.input() {
             items[n] = wait_item(i, signals::WRITABLE | signals::PEER_CLOSED);
             n += 1;
         }

@@ -18,6 +18,7 @@ use crate::sys;
 use crate::time::Instant;
 
 const AF_UNIX: u64 = 1;
+const SOCK_STREAM: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 const MSG_DONTWAIT: u64 = 0x40;
@@ -302,6 +303,22 @@ impl Channel {
         Ok((Channel(a), Channel(b)))
     }
 
+    /// A connected pair on a BYTE-STREAM conn (SOCK_STREAM unix socketpair):
+    /// reads split and merge sends freely — POSIX pipe semantics for children
+    /// that `read()` in any chunk size (on SOCK_SEQPACKET a short read drops
+    /// the record's surplus — a glibc program that reads byte-wise, like
+    /// bash's `read(0, _, 1)`, gets the first byte of every record and loses
+    /// the rest). Envelope reads/writes still work — reassembly counts bytes,
+    /// not records — but messages are no longer atomic across writers.
+    pub fn create_stream() -> Result<(Channel, Channel)> {
+        let mut raw = [0i32; 2];
+        sys::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, raw.as_mut_ptr() as u64)?;
+        let a = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: raw[0] as u64, aux: 0 })?;
+        let b = crate::handle::register(obj::CHANNEL, Backing::Fd { fd: raw[1] as u64, aux: 0 })?;
+        record_pair(a.raw(), b.raw());
+        Ok((Channel(a), Channel(b)))
+    }
+
     pub fn from_handle(h: Handle) -> Self {
         Channel(h)
     }
@@ -464,13 +481,25 @@ impl Channel {
         // the surplus past the buffer silently. Writers fragment at RECORD_CAP.
         let mut scratch = [0u8; 4096];
         let (n, fds) = recv_with_fds(fd, &mut scratch)?;
-        if n < HDR_LEN {
-            return Err(Error::IO);
+        let magic_ok = n >= HDR_LEN && u32::from_le_bytes(scratch[0..4].try_into().unwrap()) == WIRE_MAGIC;
+        if !magic_ok {
+            // A record without our envelope is a foreign writer's payload: a spawned
+            // program's fd1 is this same socket, and its plain write() frames bare
+            // records. They ARE the message bytes — a byte-stream read must not
+            // error on them (an Err(IO) here latches output_closed upstream and
+            // deafens the channel forever). Any fds that smuggled in are closed:
+            // only an envelope may carry handles.
+            for f in fds {
+                let _ = sys::fd_close(f);
+            }
+            handles.clear();
+            buf.clear();
+            buf.extend_from_slice(&scratch[..n]);
+            return Ok(());
         }
-        let magic = u32::from_le_bytes(scratch[0..4].try_into().unwrap());
         let payload_len = u32::from_le_bytes(scratch[4..8].try_into().unwrap()) as usize;
         let nh = u32::from_le_bytes(scratch[8..12].try_into().unwrap()) as usize;
-        if magic != WIRE_MAGIC || nh > limits::MSG_HANDLES_MAX || payload_len > WIRE_MAX {
+        if nh > limits::MSG_HANDLES_MAX || payload_len > WIRE_MAX {
             return Err(Error::IO);
         }
         let desc_end = HDR_LEN + nh * DESC_LEN;

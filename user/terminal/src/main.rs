@@ -655,6 +655,16 @@ fn load(path: &str) -> Option<Font<'static>> {
     Font::from_bytes(bytes).ok()
 }
 
+/// POSIX terminal programs that want a real tty (isatty, termios): the shell
+/// pool and the ncurses-fullscreen set shipped from the Debian payload.
+fn posix_term(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "bash" | "dash" | "htop" | "busybox" | "vi" | "less" | "more" | "top" | "watch"
+    )
+}
+
 fn main() -> i32 {
     let start_ms = vibe_rt::time::Instant::now().as_nanos() / 1_000_000;
     let Some(regular) = load("/fonts/SourceCodePro-Regular.ttf") else {
@@ -667,9 +677,19 @@ fn main() -> i32 {
     let px = term.pixel_size_for(cols, rows);
     let min = term.pixel_size_for(20, 5);
     let args: Vec<&str> = process::args().skip(1).collect();
-    let (path, rest) = match args.split_first() {
-        Some((p, r)) => (*p, r),
-        None => ("/bin/sh", &[][..]),
+    // Interactive programs get a real tty: bash is the desktop's shell when the
+    // image ships it; a named program keeps the channel session it was written
+    // for (native apps read its control channel) unless it is a known POSIX
+    // terminal program.
+    let (path, rest, pty) = match args.split_first() {
+        Some((p, r)) => (*p, r, posix_term(p)),
+        None => {
+            if vibe_rt::fs::stat("/bin/bash").is_ok() {
+                ("/bin/bash", &[][..], true)
+            } else {
+                ("/bin/sh", &[][..], false)
+            }
+        }
     };
     // A bare name is a program in /bin.
     let path = if path.starts_with('/') {
@@ -678,9 +698,12 @@ fn main() -> i32 {
         format!("/bin/{path}")
     };
     // A `TERM=dumb` inherited from the serial console's shell does not describe this one.
-    let cmd = Command::new(&path)
-        .args(rest.iter().copied())
-        .env_remove("TERM");
+    let cmd = Command::new(&path).args(rest.iter().copied());
+    let cmd = if pty {
+        cmd.env("TERM", "xterm")
+    } else {
+        cmd.env_remove("TERM")
+    };
     // The secret store's capability goes to the program the launcher named, after its
     // streams (`Session::spawn_with`): moved, not copied. Only when a program was named.
     let extra = if args.is_empty() {
@@ -688,7 +711,11 @@ fn main() -> i32 {
     } else {
         vibe_rt::secret::take_for_launch().into_iter().collect()
     };
-    let sess = match Session::spawn_with(cmd, Some(win_size(&term, px)), extra) {
+    let sess = match if pty {
+        Session::spawn_pty(cmd, Some(win_size(&term, px)), extra)
+    } else {
+        Session::spawn_with(cmd, Some(win_size(&term, px)), extra)
+    } {
         Ok(s) => s,
         Err(e) => {
             println!("terminal: cannot start {}: {}", path, e);
