@@ -774,7 +774,7 @@ impl Files {
                 };
                 self.info(
                     ui,
-                    &format!("vibeOS has no app to open {} ({kind}).", quoted(name)),
+                    &format!("RustuxOS has no app to open {} ({kind}).", quoted(name)),
                     false,
                 );
             }

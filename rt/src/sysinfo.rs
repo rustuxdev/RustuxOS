@@ -189,6 +189,29 @@ pub fn cmdline() -> Result<String> {
     Ok(String::from(text.trim_end()))
 }
 
+/// uname(2) fields — NUL-stripped copies of the kernel's 65-byte slots.
+pub struct UtsName {
+    pub sysname: String,
+    pub nodename: String,
+    pub release: String,
+    pub version: String,
+    pub machine: String,
+}
+
+/// uname(2): the kernel's identity strings.
+pub fn uname() -> Result<UtsName> {
+    let mut buf = [0u8; 390];
+    sys::uname(buf.as_mut_ptr() as u64)?;
+    let field = |i: usize| String::from(name_str(&buf[i * 65..i * 65 + 65]));
+    Ok(UtsName {
+        sysname: field(0),
+        nodename: field(1),
+        release: field(2),
+        version: field(3),
+        machine: field(4),
+    })
+}
+
 /// A NUL-padded name field as a string.
 pub fn name_str(name: &[u8]) -> &str {
     let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());

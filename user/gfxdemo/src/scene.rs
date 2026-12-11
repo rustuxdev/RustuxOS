@@ -299,7 +299,7 @@ impl Scene {
             c,
             (self.fonts.light, 38.0, INK),
             (r.x + 22, r.y + 52),
-            "vibeOS",
+            "RustuxOS",
         );
         self.label(
             c,

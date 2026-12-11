@@ -1,4 +1,4 @@
-//! about: the "About vibeOS" window — OS version, CPUs, memory, live uptime (a periodic
+//! about: the "About RustuxOS" window — OS version, CPUs, memory, live uptime (a periodic
 //! source of the event loop), process count, display, kernel command line; copy it all to the
 //! clipboard or close.
 
@@ -32,6 +32,9 @@ struct About {
     status: WidgetId,
     cmdline: String,
     cpus: u32,
+    sysname: String,
+    release: String,
+    machine: String,
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -62,6 +65,7 @@ impl About {
         let si = sysinfo::system().ok();
         let cmdline = sysinfo::cmdline().unwrap_or_default();
         let cpus = si.map_or(1, |s| s.cpu_count);
+        let uts = sysinfo::uname().ok();
         let mut a = About {
             cx: cx.clone(),
             uptime: WidgetId::NONE,
@@ -70,6 +74,9 @@ impl About {
             status: WidgetId::NONE,
             cmdline,
             cpus,
+            sysname: uts.as_ref().map_or_else(|| String::from("Rustux"), |u| u.sysname.clone()),
+            release: uts.as_ref().map_or_else(|| String::from("?"), |u| u.release.clone()),
+            machine: uts.map_or_else(|| String::from("x86_64"), |u| u.machine),
         };
         let screen = cx.screen_size();
         ui.build(|b| {
@@ -78,10 +85,13 @@ impl About {
                     b.row().spacing(16).children(|b| {
                         b.icon(Icon::Info, 48).tone(Tone::Accent);
                         b.column().spacing(2).fill().children(|b| {
-                            b.title("vibeOS");
+                            b.title("RustuxOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
+                                "Version {} \u{b7} {} \u{b7} {} kernel {}",
+                                env!("CARGO_PKG_VERSION"),
+                                a.machine,
+                                a.sysname,
+                                a.release
                             ));
                         });
                     });
@@ -90,8 +100,9 @@ impl About {
                             b,
                             "Processor",
                             &format!(
-                                "{} \u{d7} arm64 CPU{}",
+                                "{} \u{d7} {} CPU{}",
                                 cpus,
+                                a.machine,
                                 if cpus == 1 { "" } else { "s" }
                             ),
                         );
@@ -151,8 +162,11 @@ impl About {
     fn summary(&self) -> String {
         let s = sysinfo::system().ok();
         format!(
-            "vibeOS {} (arm64, QEMU virt)\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+            "RustuxOS {} ({}, {} kernel {})\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
             env!("CARGO_PKG_VERSION"),
+            self.machine,
+            self.sysname,
+            self.release,
             self.cpus,
             s.map_or(0, |s| mib(s.total_ram)),
             s.map_or(String::new(), |s| uptime_text(s.uptime_ns)),
@@ -180,7 +194,7 @@ impl App for About {
 fn main() -> i32 {
     println!("about: main entered");
     vibe_app::run(
-        WindowOptions::new("About vibeOS", 460, 440)
+        WindowOptions::new("About RustuxOS", 460, 440)
             .app("About", Icon::Info)
             .min_size(380, 400)
             .centered(),

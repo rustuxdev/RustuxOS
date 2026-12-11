@@ -82,7 +82,7 @@ fn build() {
 }
 
 /// Writes a newc cpio archive of `entries` (name -> bytes) to `out`.
-fn write_cpio(out: &Path, entries: &[(String, Vec<u8>)]) {
+fn write_cpio(out: &Path, entries: &[(String, Vec<u8>)], links: &[(String, String)]) {
     let mut buf: Vec<u8> = Vec::new();
     let mut ino: u32 = 1;
     fn hdr(buf: &mut Vec<u8>, ino: u32, mode: u32, size: u32, name: &str) {
@@ -105,7 +105,14 @@ fn write_cpio(out: &Path, entries: &[(String, Vec<u8>)]) {
         }
     }
     for (name, data) in entries {
-        let mode = if name == "init" || name.starts_with("bin/") {
+        let mode = if name == "init"
+            || name.starts_with("bin/")
+            || name.starts_with("sbin/")
+            || name.starts_with("usr/bin/")
+            || name.starts_with("usr/sbin/")
+            || name.starts_with("usr/lib/apt/methods/")
+            || name.starts_with("lib64/")
+        {
             0o100755
         } else {
             0o100644
@@ -113,6 +120,16 @@ fn write_cpio(out: &Path, entries: &[(String, Vec<u8>)]) {
         hdr(&mut buf, ino, mode, data.len() as u32, name);
         ino += 1;
         buf.extend_from_slice(data);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+    // Symlink entries (busybox multicall applets): the kernel's initrd
+    // loader follows S_IFLNK like its mkinitrd's `link:` records.
+    for (name, target) in links {
+        hdr(&mut buf, ino, 0o120777, target.len() as u32, name);
+        ino += 1;
+        buf.extend_from_slice(target.as_bytes());
         while buf.len() % 4 != 0 {
             buf.push(0);
         }
@@ -146,6 +163,7 @@ fn image() {
 
     // ---- initrd: /init + /bin/* ----
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut cpio_links: Vec<(String, String)> = Vec::new();
     // pid 1: the compositor for now (there is no init port yet); hello stays a /bin test.
     // `--test-init` boots the serial-console shell-pipeline test instead (no GUI).
     let test_init = std::env::args().any(|a| a == "--test-init") || std::env::var("RUSTUXOS_TEST_INIT").is_ok();
@@ -192,6 +210,131 @@ fn image() {
             .unwrap_or_else(|e| die(&format!("etc {f}: {e}")));
         entries.push((format!("etc/{f}"), data));
     }
+    // ---- Debian userland payload (from the kernel tree's proven set) ----
+    // The same binaries the kernel's own initrds carry: real shells, the
+    // busybox multicall binary, dpkg/apt, the ncurses runtime and QEMU's
+    // slirp DNS. Everything is a file the kernel is already tested against.
+    if !test_init {
+        let ku = linux_rust();
+        let mut put = |src: &std::path::Path, arc: &str| {
+            let data = fs::read(src)
+                .unwrap_or_else(|e| die(&format!("{}: {e}", src.display())));
+            entries.push((arc.to_string(), data));
+        };
+        // Shells and the multicall toolbox.
+        put(&ku.join("kernel/user/bash"), "bin/bash");
+        put(&ku.join("kernel/user/dash"), "bin/dash");
+        put(&ku.join("kernel/user/busybox"), "bin/busybox");
+        put(&ku.join("kernel/user/htop"), "bin/htop");
+        // dpkg + its runtime (real .deb installs).
+        for (src, arc) in [
+            ("kernel/user/dpkg", "usr/bin/dpkg"),
+            ("kernel/user/dpkg-deb", "usr/bin/dpkg-deb"),
+            ("kernel/user/dpkg-query", "usr/bin/dpkg-query"),
+            ("kernel/user/dpkg-split", "usr/bin/dpkg-split"),
+            ("kernel/user/ldconfig", "sbin/ldconfig"),
+            ("kernel/user/ldconfig", "usr/sbin/ldconfig"),
+        ] {
+            put(&ku.join(src), arc);
+        }
+        for e in fs::read_dir(ku.join("kernel/user/libdpkg")).unwrap() {
+            let e = e.unwrap();
+            put(
+                &e.path(),
+                &format!("lib/x86_64-linux-gnu/{}", e.file_name().to_string_lossy()),
+            );
+        }
+        // apt + its helper tree, methods, tables and ~40 runtime libs.
+        for (src, arc) in [
+            ("apt-get", "usr/bin/apt-get"),
+            ("apt-helper", "usr/lib/apt/apt-helper"),
+            ("gpgv", "usr/bin/gpgv"),
+        ] {
+            put(&ku.join("kernel/user/aptroot").join(src), arc);
+        }
+        // `apt` itself: the host binary links exactly the libapt-pkg the
+        // kernel's aptroot ships (verified byte-identical) — all other deps
+        // ride the lib scan below.
+        put(Path::new("/usr/bin/apt"), "usr/bin/apt");
+        for e in fs::read_dir(ku.join("kernel/user/aptroot/methods")).unwrap() {
+            let e = e.unwrap();
+            put(
+                &e.path(),
+                &format!("usr/lib/apt/methods/{}", e.file_name().to_string_lossy()),
+            );
+        }
+        for e in fs::read_dir(ku.join("kernel/user/aptroot/dpkgtables")).unwrap() {
+            let e = e.unwrap();
+            put(
+                &e.path(),
+                &format!("usr/share/dpkg/{}", e.file_name().to_string_lossy()),
+            );
+        }
+        for e in fs::read_dir(ku.join("kernel/user/aptroot")).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("lib")
+                && name != "libc.so.6"
+                && name != "libm.so.6"
+                && e.path().is_file()
+            {
+                put(&e.path(), &format!("lib/x86_64-linux-gnu/{name}"));
+            }
+        }
+        // Runtime: dynamic loader, libc, ncurses stack, terminfo, DNS.
+        for (src, arc) in [
+            ("kernel/user/libtinfo.so.6", "lib/x86_64-linux-gnu/libtinfo.so.6"),
+            ("kernel/user/libncursesw.so.6", "lib/x86_64-linux-gnu/libncursesw.so.6"),
+            ("kernel/user/libm.so.6", "lib/x86_64-linux-gnu/libm.so.6"),
+            ("kernel/user/terminfo_x/xterm", "usr/share/terminfo/x/xterm"),
+            ("kernel/user/resolv.conf", "etc/resolv.conf"),
+            ("kernel/user/aptetc/sources.list", "etc/apt/sources.list"),
+            ("kernel/user/aptetc/99rustux", "etc/apt/apt.conf.d/99rustux"),
+            // User/group database + resolver config — whoami, login and NSS
+            // all read these.
+            ("kernel/user/etc/passwd", "etc/passwd"),
+            ("kernel/user/etc/group", "etc/group"),
+            // NB: etc/shadow is deliberately NOT packed — it carries a real
+            // root sha512crypt hash. Nothing in the guest needs password auth
+            // (sshd is pubkey-only); shipping it would expose the hash to
+            // offline cracking and arm busybox login/su with it.
+            ("kernel/user/etc/hosts", "etc/hosts"),
+            ("kernel/user/etc/nsswitch.conf", "etc/nsswitch.conf"),
+            ("kernel/user/etc/securetty", "etc/securetty"),
+        ] {
+            put(&ku.join(src), arc);
+        }
+        put(
+            Path::new("/lib64/ld-linux-x86-64.so.2"),
+            "lib64/ld-linux-x86-64.so.2",
+        );
+        put(
+            Path::new("/lib/x86_64-linux-gnu/libc.so.6"),
+            "lib/x86_64-linux-gnu/libc.so.6",
+        );
+        // busybox multicall applets — symlinks, the set our own userland
+        // does not already provide.
+        for a in [
+            "[", "awk", "basename", "cat", "chgrp", "chmod", "chown", "chroot",
+            "clear", "comm", "cp", "cpio", "date", "dd", "df", "dirname", "dmesg",
+            "du", "echo", "expr", "free", "ftpget", "ftpput", "groups", "hexdump",
+            "hostname", "id", "install", "ip", "ipaddr", "kill", "killall",
+            "less", "ln", "logname", "ls", "md5sum", "mkdir", "mkfifo", "mktemp",
+            "more", "mount", "mountpoint", "mv", "netstat", "nice", "nl", "nohup",
+            "nproc", "nslookup", "od", "pgrep", "pidof", "pkill", "printenv",
+            "printf", "ps", "pstree", "pwd", "readlink", "realpath", "reboot",
+            "reset", "rev", "rm", "rmdir", "route", "seq", "setsid", "sha1sum",
+            "sha256sum", "sha512sum", "sleep", "stat", "strings", "stty", "sync",
+            "tac", "tee", "telnet", "test", "time", "timeout", "top", "touch",
+            "traceroute", "tree", "truncate", "tty", "umount", "uname", "unlink",
+            "uptime", "users", "usleep", "vi", "watch", "which", "who", "whoami",
+            "xargs", "xxd", "yes",
+        ] {
+            cpio_links.push((format!("bin/{a}"), "/bin/busybox".to_string()));
+        }
+        cpio_links.push(("sbin/start-stop-daemon".to_string(), "/bin/busybox".to_string()));
+        cpio_links.push(("usr/sbin/start-stop-daemon".to_string(), "/bin/busybox".to_string()));
+    }
     // The kernel's nvdriver firmware selftests need these blobs in the
     // initrd regardless of what userland we boot.
     for (src, arc) in [
@@ -203,7 +346,7 @@ fn image() {
         entries.push((arc.to_string(), data));
     }
     let initrd = out.join("initrd.cpio");
-    write_cpio(&initrd, &entries);
+    write_cpio(&initrd, &entries, &cpio_links);
 
     // ---- crc32 the kernel's loader verifies ----
     let crc = crc32(&fs::read(&initrd).unwrap());

@@ -392,6 +392,8 @@ fn main() {
     );
     println!("init: tmpfs /data -> {:?}", dr.is_ok());
 
+    apt_dirs();
+
     if let Some(filter) = value(&args, "utest") {
         run_tests(root, &dev, filter, sshd_manager(&args));
     }
@@ -514,6 +516,100 @@ fn main() {
             m.service();
         }
     }
+}
+
+/// The libraries the initrd payload ships, as (dpkg name, version) —
+/// the dpkg status below marks them all installed so `apt install x`
+/// resolves only the missing deps instead of trying to overwrite
+/// read-only initrd files (dpkg's backup step can't hardlink them).
+/// Mirrors kernel/user/livemenu.c's BASE_PKGS.
+const BASE_PKGS: &[(&str, &str)] = &[
+    ("libc6", "2.36-9+deb12u14"),
+    ("libgcc-s1", "12.2.0-14+deb12u1"),
+    ("gcc-12-base", "12.2.0-14+deb12u1"),
+    ("libidn2-0", "2.3.3-1+b1"),
+    ("libunistring2", "1.0-2"),
+    ("libncursesw6", "6.4-4"),
+    ("libtinfo6", "6.4-4"),
+    ("libselinux1", "3.4-1+b6"),
+    ("libpcre2-8-0", "10.42-1"),
+    ("libacl1", "2.3.1-3"),
+    ("zlib1g", "1:1.2.13.dfsg-1"),
+    ("liblzma5", "5.4.1-0.2"),
+    ("libzstd1", "1.5.4+dfsg2-5"),
+    ("libbz2-1.0", "1.0.8-5+b1"),
+    ("libmd0", "1.0.4-2"),
+    ("liblz4-1", "1.9.4-1"),
+    ("libxxhash0", "0.8.1-1"),
+    ("libstdc++6", "12.2.0-14+deb12u1"),
+    ("libsystemd0", "252.30-1~deb12u2"),
+    ("libudev1", "252.30-1~deb12u2"),
+    ("libcap2", "1:2.66-4"),
+    ("libgcrypt20", "1.10.1-3"),
+    ("libgpg-error0", "1.46-1"),
+    ("libgnutls30", "3.7.9-2+deb12u3"),
+    ("libnettle8", "3.8.1-2"),
+    ("libhogweed6", "3.8.1-2"),
+    ("libgmp10", "2:6.2.1+dfsg1-1.1"),
+    ("libp11-kit0", "0.24.1-2"),
+    ("libtasn1-6", "4.19.0-2"),
+    ("libffi8", "3.4.4-1"),
+    ("libseccomp2", "2.5.4-1+deb12u1"),
+    ("libassuan0", "2.5.5-5"),
+    ("libnpth0", "1.6-3"),
+];
+
+/// The directories apt/dpkg expect (mirrors the kernel's livemenu
+/// apt_dirs): the namespace's VDIRS serve them as writable scratch.
+fn apt_dirs() {
+    use alloc::{format, string::String};
+    use vibe_rt::fs::{raw::mkdir, File};
+    for d in [
+        "/var",
+        "/var/lib",
+        "/var/lib/apt",
+        "/var/lib/apt/lists",
+        "/var/lib/apt/lists/partial",
+        "/var/lib/dpkg",
+        "/var/lib/dpkg/info",
+        "/var/lib/dpkg/updates",
+        "/var/lib/dpkg/alternatives",
+        "/var/lib/dpkg/parts",
+        "/var/lib/dpkg/triggers",
+        "/var/cache",
+        "/var/cache/apt",
+        "/var/cache/apt/archives",
+        "/var/cache/apt/archives/partial",
+        "/var/log",
+        "/var/log/apt",
+        "/etc/apt/sources.list.d",
+        "/etc/apt/preferences.d",
+        "/etc/apt/trusted.gpg.d",
+    ] {
+        let _ = mkdir(d);
+    }
+    if vibe_rt::fs::raw::stat("/var/lib/dpkg/status").is_ok() {
+        return;
+    }
+    let mut status = String::new();
+    for (name, ver) in BASE_PKGS {
+        status.push_str(&format!(
+            "Package: {name}\n\
+             Status: install ok installed\n\
+             Priority: optional\n\
+             Section: libs\n\
+             Installed-Size: 1\n\
+             Maintainer: RustuxOS <root@localhost>\n\
+             Architecture: amd64\n\
+             Multi-Arch: same\n\
+             Version: {ver}\n\
+             Description: staged on the boot media\n\
+             \n"
+        ));
+    }
+    let ok = File::create("/var/lib/dpkg/status")
+        .and_then(|f| f.write_all(status.as_bytes()));
+    println!("init: dpkg status -> {:?}", ok.map_err(|e| e.0));
 }
 
 fn yes(b: bool) -> &'static str {

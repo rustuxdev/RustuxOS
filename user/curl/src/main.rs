@@ -89,7 +89,7 @@ fn parse(args: &[&str]) -> Result<Opts, String> {
         data: None,
         max_time: None,
         connect_timeout: None,
-        agent: String::from("curl/8.0 (vibeOS)"),
+        agent: String::from("curl/8.0 (RustuxOS)"),
     };
     let mut i = 0;
     while i < args.len() {

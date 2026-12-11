@@ -66,7 +66,7 @@ pub fn load_or_create() -> Result<HostKey, (&'static str, u8)> {
 
 /// Writes the `.pub` line of `k` (a failure is logged: the key still serves).
 fn write_pub(k: &HostKey) {
-    let mut line = openssh_line(k.public(), "vibeOS host key");
+    let mut line = openssh_line(k.public(), "RustuxOS host key");
     line.push('\n');
     if let Err(e) = fs::write_atomic(PUB_PATH, line.as_bytes()) {
         vibe_rt::println!("sshd: cannot write {}: {:?}", PUB_PATH, e);

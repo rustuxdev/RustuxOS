@@ -437,6 +437,10 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
     let si = sysinfo::system().ok();
     let cpus = si.map_or(1, |s| s.cpu_count);
     let mem = si.map_or(0, |s| s.total_ram / (1024 * 1024));
+    let uts = sysinfo::uname().ok();
+    let machine = uts.as_ref().map_or("x86_64", |u| u.machine.as_str());
+    let sysname = uts.as_ref().map_or("Rustux", |u| u.sysname.as_str());
+    let release = uts.as_ref().map_or("?", |u| u.release.as_str());
     page(
         b,
         "About",
@@ -449,10 +453,13 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                     .children(|b| {
                         b.icon(Icon::Info, 44).tone(Tone::Accent);
                         b.column().spacing(2).fill().children(|b| {
-                            b.title("vibeOS");
+                            b.title("RustuxOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
+                                "Version {} \u{b7} {} \u{b7} {} kernel {}",
+                                env!("CARGO_PKG_VERSION"),
+                                machine,
+                                sysname,
+                                release
                             ));
                         });
                     });
@@ -461,8 +468,9 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                     (
                         "Processor",
                         format!(
-                            "{} \u{d7} arm64 CPU{}",
+                            "{} \u{d7} {} CPU{}",
                             cpus,
+                            machine,
                             if cpus == 1 { "" } else { "s" }
                         ),
                     ),

@@ -173,7 +173,7 @@ fn main() -> i32 {
         &mut conn,
         Request::get(url.clone()),
         &opts,
-        "Wget/1.21 (vibeOS)",
+        "Wget/1.21 (RustuxOS)",
         &mut |t| {
             if let http::Trace::Redirect(u) = t {
                 redirects.push(alloc::format!("{u}"));
