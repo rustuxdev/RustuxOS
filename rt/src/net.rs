@@ -908,7 +908,22 @@ fn netlink_dump(ty: u16, payload: &[u8]) -> Result<Vec<u8>> {
                 break;
             }
             let mut buf = vec![0u8; 4096];
-            let n = match sys::recvmsg(fd, buf.as_mut_ptr() as u64, sys::MSG_DONTWAIT) {
+            let mut riov = crate::channel::IOVec {
+                base: buf.as_mut_ptr() as u64,
+                len: buf.len() as u64,
+            };
+            let mut rmsg = MsgHdr {
+                name: 0,
+                namelen: 0,
+                _pad: 0,
+                iov: &mut riov as *mut crate::channel::IOVec as u64,
+                iovlen: 1,
+                control: 0,
+                controllen: 0,
+                flags: 0,
+                _pad2: 0,
+            };
+            let n = match sys::recvmsg(fd, &mut rmsg as *mut MsgHdr as u64, sys::MSG_DONTWAIT) {
                 Ok(n) => n as usize,
                 Err(Error::SHOULD_WAIT) => {
                     crate::sys::nanosleep(2_000_000);
@@ -961,9 +976,10 @@ fn nl_walk(buf: &[u8], mut f: impl FnMut(u16, &[u8])) {
         // Attributes start after the fixed family header (4 or 16 bytes; the
         // alignment padding is included in the payload offsets below).
         let mut a = match ty {
-            RTM_GETLINK => 16,
-            RTM_GETADDR => 8,
-            RTM_GETROUTE => 12,
+            // Reply types are RTM_NEW{LINK,ADDR,ROUTE} = GET-2.
+            16 => 16, // RTM_NEWLINK: ifinfomsg is 16 bytes
+            20 => 8,  // RTM_NEWADDR: ifaddrmsg is 8 bytes
+            24 => 12, // RTM_NEWROUTE: rtmsg is 12 bytes
             _ => body.len(),
         };
         while a + 4 <= body.len() {
