@@ -405,6 +405,55 @@ fn image() {
     eprintln!("image: {}", esp.display());
 }
 
+/// Bootable hybrid ISO — same xorriso/El Torito recipe as the kernel
+/// repo's rustux-demo.iso: BIOS stub entry + ESP superfloppy as the
+/// UEFI boot image, isohybrid MBR for dd-to-USB. Run `image` first.
+fn iso() {
+    let out = out_dir();
+    let esp = out.join("esp.img");
+    let initrd = out.join("initrd.cpio");
+    for f in [&esp, &initrd] {
+        if !f.exists() {
+            die(&format!("{} missing — run `cargo xtask image` first", f.display()));
+        }
+    }
+    let isoroot = out.join("isoroot");
+    let _ = fs::remove_dir_all(&isoroot);
+    fs::create_dir_all(isoroot.join("EFI/BOOT")).unwrap();
+    fs::copy(kernel_efi(), isoroot.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
+    fs::copy(&initrd, isoroot.join("initrd.cpio")).unwrap();
+    fs::copy(&esp, isoroot.join("esp.img")).unwrap();
+    // 512B BIOS stub: signature-only (the stub never runs — we only
+    // support UEFI) so the El Torito catalog matches distro media.
+    let mut stub = vec![0xFAu8, 0xFC, 0xF4];
+    stub.resize(510, 0xF4);
+    stub.extend_from_slice(&[0x55, 0xAA]);
+    fs::write(isoroot.join("biosboot.img"), &stub).unwrap();
+
+    let iso = out.join("rustuxos-desktop.iso");
+    let st = run_cmd(Command::new("xorriso")
+        .args([
+            "-as", "mkisofs",
+            "-o",
+        ])
+        .arg(&iso)
+        .args([
+            "-V", "RUSTUXOS",
+            "-J", "-r",
+            "-b", "biosboot.img",
+            "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+            "-eltorito-alt-boot",
+            "-e", "esp.img", "-no-emul-boot",
+            "-isohybrid-mbr", "/usr/lib/syslinux/mbr/gptmbr.bin",
+            "-isohybrid-gpt-basdat",
+        ])
+        .arg(&isoroot));
+    if !st.success() {
+        die("xorriso failed");
+    }
+    eprintln!("iso: {}", iso.display());
+}
+
 /// crc32 (IEEE) — the kernel checks the initrd against this.
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = !0;
@@ -522,6 +571,7 @@ fn main() {
     match it.next().as_deref() {
         Some("build") => build(),
         Some("image") => image(),
+        Some("iso") => iso(),
         Some("run") => run(),
         Some("run-tests") => run_tests(),
         Some("test") => test_boot(),
