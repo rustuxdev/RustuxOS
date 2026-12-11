@@ -249,6 +249,11 @@ fn image() {
             ("apt-get", "usr/bin/apt-get"),
             ("apt-helper", "usr/lib/apt/apt-helper"),
             ("gpgv", "usr/bin/gpgv"),
+            // apt-key shim (kernel/user/aptkey.c): translates the gpgv
+            // method's `apt-key ... verify --status-fd N SIG DATA` call into
+            // a direct gpgv exec — the real apt-key is a shell script and
+            // the kernel has no shebang exec.
+            ("apt-key", "usr/bin/apt-key"),
         ] {
             put(&ku.join("kernel/user/aptroot").join(src), arc);
         }
@@ -290,6 +295,12 @@ fn image() {
             ("kernel/user/resolv.conf", "etc/resolv.conf"),
             ("kernel/user/aptetc/sources.list", "etc/apt/sources.list"),
             ("kernel/user/aptetc/99rustux", "etc/apt/apt.conf.d/99rustux"),
+            // Debian archive keyring for signed-by verification (extracted
+            // from the debian-archive-keyring deb; bookworm keys inside).
+            (
+                "kernel/user/aptetc/debian-archive-keyring.gpg",
+                "usr/share/keyrings/debian-archive-keyring.gpg",
+            ),
             // User/group database + resolver config — whoami, login and NSS
             // all read these.
             ("kernel/user/etc/passwd", "etc/passwd"),
