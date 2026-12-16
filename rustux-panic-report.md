@@ -75,3 +75,30 @@ non-panic paths too.
 - tmpfs mounts, /dev/fb0, evdev keyboard — working.
 - seqpacket record semantics themselves (atomicity, one-record-per-recv)
   are correct — userspace fragmentation relies on them.
+
+## 5. NEW (2026-12-16): smp.rs:597 work-queue index corruption — memory corruption under apt/dpkg load
+
+Evidence, GUI boot on kernel b7d1427e (-smp 1!), `apt install chromium` mid-unpack:
+
+```
+[173.510] pid 18 usr/bin/dpkg exit(0) ofds 37 tabs 8 slots 56 refs 56 tcps 0
+[265.210] pid 22 usr/bin/dpkg exit(0) ofds 39 tabs 8 slots 58 refs 58 tcps 0
+rustux: PANIC: panicked at kernel/src/smp.rs:597:21:
+index out of bounds: the len is 32 but the index is 959791360
+```
+
+smp.rs:597 is `batch[n] = (q[h].f, q[h].arg)` in work_drain. `h` is loaded
+from WORK_HEAD[c] and only ever advanced as `(h+1) % WORK_CAP` (WORK_CAP=32
+= the len) — a valid h can NEVER be 959791360. Since the boot is -smp 1
+(single cpu, no cross-cpu pushers, no true parallelism), this is NOT an SMP
+memory-ordering race: WORK_HEAD[0] must have been overwritten by a wild
+write from elsewhere. Prime suspects given the timing (heavy dpkg fork/
+exec/mmap/fd churn): the enlarged fd/ofd table structures or other statics
+neighbouring WORK_HEAD — the same family as the fdi=255 corruption (item 1),
+possibly not fully fixed.
+
+Reproducible stress test: boot the desktop image, in the terminal run
+`apt update && apt install chromium` — dies within minutes of dpkg load.
+Before the panic, apt+dpkg genuinely work (update fetches 8.9 MB, multiple
+dpkg runs exit 0) — so this is the last blocker for real Debian package
+use, not one of many.
