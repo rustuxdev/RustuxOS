@@ -323,6 +323,21 @@ fn image() {
             Path::new("/lib/x86_64-linux-gnu/libc.so.6"),
             "lib/x86_64-linux-gnu/libc.so.6",
         );
+        // Mirror override: deb.debian.org is fastly's CDN, which is
+        // unreachable from the current host network (post-migration routing —
+        // even forced IPv4 fails while the rest of the internet works). Point
+        // apt at a national mirror instead; same bookworm content, same
+        // signed-by verification. Env override for other hosts.
+        let mirror = std::env::var("RUSTUXOS_APT_MIRROR")
+            .unwrap_or_else(|_| "ftp.de.debian.org".into());
+        for e in entries.iter_mut() {
+            if e.0 == "etc/apt/sources.list" {
+                let text = String::from_utf8_lossy(&e.1).into_owned();
+                e.1 = text
+                    .replace("deb.debian.org", &mirror)
+                    .into_bytes();
+            }
+        }
         // busybox multicall applets — symlinks, the set our own userland
         // does not already provide.
         for a in [
